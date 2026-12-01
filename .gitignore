@@ -58,7 +58,7 @@ temp/
 backend/data/
 temp/
 CONFIDENTIAL/
-data/
+/data/
 coll/
 
 .antigravityclibackend/test.env

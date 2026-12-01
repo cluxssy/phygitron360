@@ -23,8 +23,11 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # so that the python module imports (backend.modules...) work correctly
 COPY . ./backend/
 
+# Build-time import sanity check
+RUN python -c "import backend.main"
+
 # Expose the port Uvicorn runs on
 EXPOSE 8000
 
-# Start the FastAPI application as a module
-CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+# Start the FastAPI application as a module (aligned with App Spec)
+CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
