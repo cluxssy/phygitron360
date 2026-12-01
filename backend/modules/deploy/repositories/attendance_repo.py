@@ -278,6 +278,40 @@ class AttendanceRepository:
         finally:
             conn.close()
 
+    def update_leave_range(self, leave_id: int, start_date: str, end_date: str, duration_days: float,
+                           start_day_type: str, end_day_type: str, tenant_id: str = 'public'):
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor()
+            self._set_path(cur, tenant_id)
+            cur.execute('''
+                UPDATE leaves
+                SET start_date = %s, end_date = %s, duration_days = %s,
+                    start_day_type = %s, end_day_type = %s
+                WHERE id = %s
+            ''', (start_date, end_date, duration_days, start_day_type, end_day_type, leave_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def get_leaves_covering_date(self, employee_code: str, target_date: str, tenant_id: str = 'public') -> List[Dict[str, Any]]:
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            self._set_path(cur, tenant_id)
+            cur.execute('''
+                SELECT * FROM leaves
+                WHERE employee_code = %s
+                  AND status IN ('Pending', 'Approved')
+                  AND start_date <= %s
+                  AND end_date >= %s
+                ORDER BY applied_at DESC
+            ''', (employee_code, target_date, target_date))
+            rows = cur.fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
     def get_daily_log(self, date: str, manager_code: Optional[str] = None, tenant_id: str = 'public') -> List[Dict[str, Any]]:
         conn = get_db_connection()
         try:

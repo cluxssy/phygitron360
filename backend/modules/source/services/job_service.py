@@ -380,35 +380,41 @@ class JobService:
 
                 if is_internal:
                     # Internal employee opportunity notification
-                    from backend.core.email_service_extended import send_internal_opportunity_email
-                    try:
-                        dept = role.get("department", "General Operations") if role_id is not None and 'role' in locals() and role else "Internal Careers"
-                        send_internal_opportunity_email(
-                            to_email=to_email,
-                            employee_name=cand["full_name"],
-                            job_title=role_name,
-                            department=dept,
-                            application_deadline=deadline or "Open via Employee Central",
-                            company_name="Phygitron 360",
-                            portal_link=portal_link
-                        )
-                    except Exception as exc:
-                        logger.warning(f"Internal opportunity email failed for {to_email}: {exc}")
+                    from backend.core.notification_settings import get_tenant_notification_setting
+                    int_tenant = cand.get("tenant_id") or "public"
+                    int_cfg = get_tenant_notification_setting(int_tenant, "internal_job_opportunity")
+
+                    if int_cfg.get("email_enabled", True):
+                        from backend.core.email_service_extended import send_internal_opportunity_email
+                        try:
+                            dept = role.get("department", "General Operations") if role_id is not None and 'role' in locals() and role else "Internal Careers"
+                            send_internal_opportunity_email(
+                                to_email=to_email,
+                                employee_name=cand["full_name"],
+                                job_title=role_name,
+                                department=dept,
+                                application_deadline=deadline or "Open via Employee Central",
+                                company_name="Phygitron 360",
+                                portal_link=portal_link
+                            )
+                        except Exception as exc:
+                            logger.warning(f"Internal opportunity email failed for {to_email}: {exc}")
                         
                     # System notification
-                    try:
-                        from backend.modules.admin.repositories.notification_repo import NotificationRepository
-                        if user_id:
+                    if int_cfg.get("in_app_enabled", True) and user_id:
+                        try:
+                            from backend.modules.deploy.repositories.notification_repo import NotificationRepository
                             notif_repo = NotificationRepository()
                             notif_repo.create_notification(
+                                employee_code=None,
                                 user_id=user_id,
-                                tenant_id=cand.get("tenant_id") or "public",
+                                tenant_id=int_tenant,
                                 title=f"Application Update: {role_name}",
                                 message=f"You have been invited to the next stage for the {role_name} role. Check your My Opportunities tab.",
-                                type="alert"
+                                n_type="alert"
                             )
-                    except Exception as e:
-                        logger.error(f"Failed to create system notification: {e}")
+                        except Exception as e:
+                            logger.error(f"Failed to create system notification: {e}")
                 else:
                     # External Candidate email
                     try:

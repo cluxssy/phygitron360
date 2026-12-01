@@ -4,7 +4,9 @@ import calendar
 from backend.core.database import get_db_connection
 from backend.modules.deploy.services.attendance_service import AttendanceService
 from backend.modules.deploy.repositories.attendance_repo import AttendanceRepository
-from backend.core.email_service_extended import send_bimonthly_report_email
+from backend.core.email_service_extended import send_bimonthly_report_email, send_weekly_dashboard_email
+from backend.core.notification_settings import get_tenant_notification_setting
+from backend.modules.deploy.services.notification_service import add_notification
 
 def get_active_tenants():
     conn = get_db_connection()
@@ -71,54 +73,237 @@ def run_bimonthly_report():
     tenants = get_active_tenants()
     for tenant_id, company_name in tenants:
         try:
+            bimonthly_cfg = get_tenant_notification_setting(tenant_id, "bimonthly_attendance_report")
+            if not bimonthly_cfg.get("email_enabled", True):
+                continue
+            allowed_roles = set(bimonthly_cfg.get("recipient_roles", ["org_admin", "manager"]))
+            custom_emails = bimonthly_cfg.get("custom_emails", [])
+
             service = AttendanceService(tenant_id=tenant_id)
             repo = AttendanceRepository()
             sent_emails = set()
 
-            # 1. Send Organization-Wide Report to Org Admin(s)
-            org_admins = repo.get_tenant_org_admins(tenant_id)
-            if org_admins:
+            # 1. Send Organization-Wide Report to Org Admin(s) & custom recipients
+            if "org_admin" in allowed_roles or custom_emails:
                 org_report_data = service.get_bimonthly_report(year, month, cycle_num, manager_code=None)
                 if org_report_data:
-                    for admin in org_admins:
-                        admin_email = admin.get('email')
-                        admin_name = admin.get('name') or f"{company_name} Administrator"
-                        if not admin_email:
+                    if "org_admin" in allowed_roles:
+                        org_admins = repo.get_tenant_org_admins(tenant_id)
+                        for admin in org_admins:
+                            admin_email = admin.get('email')
+                            admin_name = admin.get('name') or f"{company_name} Administrator"
+                            if not admin_email:
+                                continue
+                            send_bimonthly_report_email(
+                                to_email=admin_email,
+                                manager_name=admin_name,
+                                report_data=org_report_data,
+                                period_label=period_label,
+                                company_name=company_name,
+                                is_org_wide=True
+                            )
+                            sent_emails.add(admin_email.strip().lower())
+
+                    for custom_email in custom_emails:
+                        if custom_email.strip().lower() in sent_emails:
                             continue
                         send_bimonthly_report_email(
-                            to_email=admin_email,
-                            manager_name=admin_name,
+                            to_email=custom_email,
+                            manager_name=f"{company_name} Team",
                             report_data=org_report_data,
                             period_label=period_label,
                             company_name=company_name,
                             is_org_wide=True
                         )
-                        sent_emails.add(admin_email.strip().lower())
+                        sent_emails.add(custom_email.strip().lower())
 
             # 2. Send Team-Specific Attendance Reports to Line Managers
-            managers = repo.get_all_managers(tenant_id)
-            for manager_code in managers:
-                manager_email = repo.get_employee_email(manager_code, tenant_id)
-                manager_name = repo.get_employee_name(manager_code, tenant_id)
-                if not manager_email:
-                    continue
+            if "manager" in allowed_roles:
+                managers = repo.get_all_managers(tenant_id)
+                for manager_code in managers:
+                    manager_email = repo.get_employee_email(manager_code, tenant_id)
+                    manager_name = repo.get_employee_name(manager_code, tenant_id)
+                    if not manager_email:
+                        continue
 
-                # Skip if this manager is an Org Admin who already received the full organization-wide report
-                if manager_email.strip().lower() in sent_emails:
-                    continue
+                    # Skip if this manager is an Org Admin who already received the full organization-wide report
+                    if manager_email.strip().lower() in sent_emails:
+                        continue
 
-                report_data = service.get_bimonthly_report(year, month, cycle_num, manager_code=manager_code)
-                if not report_data:
-                    continue
+                    report_data = service.get_bimonthly_report(year, month, cycle_num, manager_code=manager_code)
+                    if not report_data:
+                        continue
 
-                send_bimonthly_report_email(
-                    to_email=manager_email,
-                    manager_name=manager_name,
-                    report_data=report_data,
-                    period_label=period_label,
-                    company_name=company_name,
-                    is_org_wide=False
-                )
-                sent_emails.add(manager_email.strip().lower())
+                    send_bimonthly_report_email(
+                        to_email=manager_email,
+                        manager_name=manager_name,
+                        report_data=report_data,
+                        period_label=period_label,
+                        company_name=company_name,
+                        is_org_wide=False
+                    )
+                    sent_emails.add(manager_email.strip().lower())
         except Exception as e:
             print(f"Error sending bimonthly report for tenant {tenant_id}: {e}")
+
+
+def send_weekly_dashboard_for_tenant(
+    tenant_id: str,
+    company_name: str = None,
+    reference_date: datetime = None,
+) -> dict:
+    """
+    Compute and dispatch the Weekly Attendance Dashboard & Defaulters for a single tenant,
+    respecting the tenant's notification_settings for `weekly_attendance_dashboard`.
+    """
+    cfg = get_tenant_notification_setting(tenant_id, "weekly_attendance_dashboard")
+    email_enabled = bool(cfg.get("email_enabled", True))
+    in_app_enabled = bool(cfg.get("in_app_enabled", True))
+    allowed_roles = set(cfg.get("recipient_roles", ["org_admin", "manager"]))
+    custom_emails = cfg.get("custom_emails", [])
+
+    if not email_enabled and not in_app_enabled:
+        return {"emails_sent": 0, "in_app_sent": 0, "skipped": True}
+
+    service = AttendanceService(tenant_id=tenant_id)
+    repo = AttendanceRepository()
+    resolved_company = company_name or repo.get_company_name(tenant_id)
+    sent_emails = set()
+    emails_sent = 0
+    in_app_sent = 0
+
+    # 1. Org-Wide Dashboard to Org Admins & Custom Recipients
+    if "org_admin" in allowed_roles or custom_emails:
+        org_dashboard = service.get_weekly_dashboard_summary(reference_date=reference_date, manager_code=None)
+        latest = org_dashboard.get("latest_week") or {}
+        defaulters = org_dashboard.get("defaulters") or []
+        week_tag = f"{latest.get('quarter', '')} {latest.get('week_label', '')}".strip()
+
+        if email_enabled:
+            if "org_admin" in allowed_roles:
+                for admin in repo.get_tenant_org_admins(tenant_id):
+                    admin_email = (admin.get("email") or "").strip()
+                    if not admin_email or admin_email.lower() in sent_emails:
+                        continue
+                    admin_name = admin.get("name") or f"{resolved_company} Administrator"
+                    if send_weekly_dashboard_email(
+                        to_email=admin_email,
+                        recipient_name=admin_name,
+                        dashboard_data=org_dashboard,
+                        company_name=resolved_company,
+                        is_org_wide=True,
+                    ):
+                        emails_sent += 1
+                    sent_emails.add(admin_email.lower())
+
+            for ce in custom_emails:
+                ce_clean = ce.strip().lower()
+                if not ce_clean or ce_clean in sent_emails:
+                    continue
+                if send_weekly_dashboard_email(
+                    to_email=ce_clean,
+                    recipient_name=f"{resolved_company} Team",
+                    dashboard_data=org_dashboard,
+                    company_name=resolved_company,
+                    is_org_wide=True,
+                ):
+                    emails_sent += 1
+                sent_emails.add(ce_clean)
+
+        if in_app_enabled and "org_admin" in allowed_roles:
+            def_names = ", ".join(d["name"] for d in defaulters[:5])
+            if len(defaulters) > 5:
+                def_names += f" +{len(defaulters) - 5} more"
+            summary_msg = (
+                f"{week_tag}: {latest.get('attendance_logged', 0)}/{latest.get('total_employees', 0)} logged, "
+                f"{latest.get('leave_applied', 0)} on leave, {latest.get('attendance_missing', 0)} missing."
+            )
+            if defaulters:
+                summary_msg += f" Defaulters: {def_names}."
+            add_notification(
+                title=f"Weekly Attendance Dashboard ({week_tag})",
+                message=summary_msg,
+                employee_code=None,
+                n_type="AdminAlert",
+                tenant_id=tenant_id,
+                event_key="weekly_attendance_dashboard",
+            )
+            in_app_sent += 1
+
+    # 2. Team-Specific Dashboard to Line Managers
+    if "manager" in allowed_roles:
+        for manager_code in repo.get_all_managers(tenant_id):
+            team_dashboard = service.get_weekly_dashboard_summary(reference_date=reference_date, manager_code=manager_code)
+            latest = team_dashboard.get("latest_week") or {}
+            if latest.get("total_employees", 0) == 0:
+                continue
+            defaulters = team_dashboard.get("defaulters") or []
+            week_tag = f"{latest.get('quarter', '')} {latest.get('week_label', '')}".strip()
+
+            manager_email = (repo.get_employee_email(manager_code, tenant_id) or "").strip()
+            manager_name = repo.get_employee_name(manager_code, tenant_id) or "Manager"
+
+            if email_enabled and manager_email and manager_email.lower() not in sent_emails:
+                if send_weekly_dashboard_email(
+                    to_email=manager_email,
+                    recipient_name=manager_name,
+                    dashboard_data=team_dashboard,
+                    company_name=resolved_company,
+                    is_org_wide=False,
+                ):
+                    emails_sent += 1
+                sent_emails.add(manager_email.lower())
+
+            if in_app_enabled:
+                def_names = ", ".join(d["name"] for d in defaulters[:5])
+                if len(defaulters) > 5:
+                    def_names += f" +{len(defaulters) - 5} more"
+                msg = (
+                    f"Team ({week_tag}): {latest.get('attendance_logged', 0)}/{latest.get('total_employees', 0)} logged, "
+                    f"{latest.get('attendance_missing', 0)} missing."
+                )
+                if defaulters:
+                    msg += f" Defaulters: {def_names}."
+                add_notification(
+                    title=f"Team Weekly Attendance ({week_tag})",
+                    message=msg,
+                    employee_code=manager_code,
+                    n_type="AdminAlert",
+                    tenant_id=tenant_id,
+                    event_key="weekly_attendance_dashboard",
+                )
+                in_app_sent += 1
+
+    return {"emails_sent": emails_sent, "in_app_sent": in_app_sent, "skipped": False}
+
+
+def run_weekly_attendance_dashboard():
+    """Scheduled Tuesday 2:00 PM IST job: dispatch Weekly Attendance Dashboard per active tenant."""
+    today = datetime.now()
+    iso_year, iso_week, _ = today.isocalendar()
+
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id FROM public.weekly_report_log WHERE year = %s AND iso_week = %s",
+            (iso_year, iso_week),
+        )
+        if cur.fetchone():
+            return  # Already sent for this ISO week
+        cur.execute(
+            "INSERT INTO public.weekly_report_log (year, iso_week) VALUES (%s, %s)",
+            (iso_year, iso_week),
+        )
+        conn.commit()
+    except Exception as e:
+        print(f"Error checking/inserting weekly_report_log: {e}")
+        return
+    finally:
+        conn.close()
+
+    for tenant_id, company_name in get_active_tenants():
+        try:
+            send_weekly_dashboard_for_tenant(tenant_id=tenant_id, company_name=company_name)
+        except Exception as e:
+            print(f"Error sending weekly attendance dashboard for tenant {tenant_id}: {e}")

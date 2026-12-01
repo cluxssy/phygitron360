@@ -25,7 +25,8 @@ class TrainingService:
                 message=f"You have been assigned a new training program: {prog_name}. Scheduled start: {date}.",
                 employee_code=code,
                 n_type="Info",
-                tenant_id=self.tenant_id
+                tenant_id=self.tenant_id,
+                event_key="training_assigned"
             )
             
         return {"success": True, "message": f"Assigned training to {len(employee_codes)} employees."}

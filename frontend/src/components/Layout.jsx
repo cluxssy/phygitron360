@@ -155,6 +155,7 @@ function LayoutContent({ children }) {
       options: [
         { label: 'Overview', icon: Home, search: '', default: true },
         { label: 'Users', icon: Shield, search: '?tab=users' },
+        { label: 'Notifications', icon: Bell, search: '?tab=notifications' },
         { label: 'Analytics', icon: BarChart3, search: '?tab=stats' },
       ],
     },

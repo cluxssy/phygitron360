@@ -214,3 +214,57 @@ def get_tenant_ops(tenant_id: str, service: AdminService = Depends(get_service))
 def update_tenant_ops(tenant_id: str, data: TenantOpsUpdate, current_user: dict = Depends(get_current_user), service: AdminService = Depends(get_service)):
     target_id = service.tenant_id if tenant_id == 'current' else tenant_id
     return service.update_tenant_ops(target_id, data.dict(exclude_none=True), current_user['username'])
+
+
+# ── Per-Tenant Notification Settings ─────────────────────────────────────────
+
+class NotificationSettingItemUpdate(BaseModel):
+    event_key: str
+    email_enabled: Optional[bool] = None
+    in_app_enabled: Optional[bool] = None
+    recipient_roles: Optional[List[str]] = None
+    custom_emails: Optional[List[str]] = None
+
+
+class NotificationSettingsBulkUpdate(BaseModel):
+    settings: List[NotificationSettingItemUpdate]
+
+
+@router.get("/notification-settings")
+def get_notification_settings(current_user: dict = Depends(get_current_user)):
+    from backend.core.notification_settings import NotificationSettingsService
+    tenant_id = current_user.get("tenant_id", "public")
+    return {"settings": NotificationSettingsService(tenant_id=tenant_id).get_all_settings()}
+
+
+@router.put("/notification-settings")
+def update_notification_settings(
+    payload: NotificationSettingsBulkUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    from backend.core.notification_settings import NotificationSettingsService
+    tenant_id = current_user.get("tenant_id", "public")
+    try:
+        updated = NotificationSettingsService(tenant_id=tenant_id).update_settings(
+            [item.dict(exclude_none=True) for item in payload.settings],
+            updated_by=current_user.get("username", "org_admin"),
+        )
+        return {"success": True, "settings": updated}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception("Failed to update notification settings for tenant %s: %s", tenant_id, e)
+        raise HTTPException(status_code=500, detail="Failed to update notification settings.")
+
+
+@router.post("/notification-settings/weekly-dashboard/trigger")
+def trigger_weekly_dashboard_now(current_user: dict = Depends(get_current_user)):
+    """Manually trigger the Weekly Attendance Dashboard & Defaulters dispatch for the current tenant."""
+    from backend.core.scheduler_jobs import send_weekly_dashboard_for_tenant
+    tenant_id = current_user.get("tenant_id", "public")
+    try:
+        result = send_weekly_dashboard_for_tenant(tenant_id=tenant_id)
+        return {"success": True, **result}
+    except Exception as e:
+        logger.exception("Failed to trigger weekly dashboard for tenant %s: %s", tenant_id, e)
+        raise HTTPException(status_code=500, detail="Failed to dispatch weekly attendance dashboard.")
