@@ -127,6 +127,10 @@ export const P = {
   SOURCE_EVALUATIONS_MANAGE: 'source.evaluations.manage',
   SOURCE_INTERVIEWS_MANAGE:  'source.interviews.manage',
 
+  // ── Source: Skills Forecasting ───────────────────────────────────────────
+  SOURCE_FORECAST_VIEW:      'source.forecast.view',
+  SOURCE_FORECAST_MANAGE:    'source.forecast.manage',
+
   // ── Verify: Assessment Central ───────────────────────────────────────────
   VERIFY_ASSESS_VIEW:      'verify.assessments.view',
   VERIFY_ASSESS_MANAGE:    'verify.assessments.manage',

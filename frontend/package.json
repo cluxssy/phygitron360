@@ -23,6 +23,7 @@
     "lucide-react": "^1.7.0",
     "marked": "^18.0.12",
     "monaco-editor": "^0.55.1",
+    "plotly.js-dist-min": "^4.3.1",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "react-dropzone": "^20.1.1",

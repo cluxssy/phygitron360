@@ -19,6 +19,7 @@ import OfferApprovals from './OfferApprovals';
 import ActiveCandidates from './ActiveCandidates';
 import InviteStatus from './InviteStatus';
 import ResumeRepo from './ResumeRepo';
+import SkillsForecast from './SkillsForecast';
 import CandidateReportModal from '../components/CandidateReportModal';
 import RoleDetailsModal from '../components/RoleDetailsModal';
 
@@ -1827,6 +1828,9 @@ export default function SourceDashboard() {
           )}
           {hasPermission(P.SOURCE_OFFERS_VIEW) && <button className={currentTab === 'offers' ? 'active' : ''} onClick={() => setTab('offers')}>Offer Approvals</button>}
           {hasPermission(P.SOURCE_CANDIDATES_VIEW) && <button className={currentTab === 'active' ? 'active' : ''} onClick={() => setTab('active')}>Active Candidates</button>}
+          {(hasPermission(P.SOURCE_FORECAST_VIEW) || hasPermission(P.SOURCE_JOBS_VIEW)) && (
+            <button className={currentTab === 'forecast' ? 'active' : ''} onClick={() => setTab('forecast')}>Skills Forecast</button>
+          )}
           <div className="sidebar-brand">
             <img src={ewandzLogo} alt="Ewandz" />
           </div>
@@ -1847,6 +1851,7 @@ export default function SourceDashboard() {
              currentTab === 'invite-status' ? 'CANDIDATE INVITATIONS' :
              currentTab === 'archive' ? 'CANDIDATE ARCHIVE' :
              currentTab === 'repo' ? 'RESUME REPOSITORY' :
+             currentTab === 'forecast' ? 'PREDICTIVE TALENT INTELLIGENCE' :
              'CANDIDATE DATABASE'}
           </p>
           <h1 className="text-4xl font-black text-black tracking-tight leading-none">
@@ -1862,6 +1867,8 @@ export default function SourceDashboard() {
               <>Recruitment Stages</>
             ) : currentTab === 'repo' ? (
               <>Resume Repository</>
+            ) : currentTab === 'forecast' ? (
+              <>Skills Demand Forecast</>
             ) : currentTab === 'invite-status' ? (
               <>Candidate Invitations</>
             ) : (
@@ -1873,6 +1880,8 @@ export default function SourceDashboard() {
               ? 'Upload and process resumes for AI-powered candidate matching'
               : currentTab === 'jobs'
               ? `${jobRoles.length} active roles`
+              : currentTab === 'forecast'
+              ? 'Future skills demand, capability transitions, and role readiness'
               : currentTab === 'offers' || currentTab === 'active' || currentTab === 'invite-status'
               ? `${user?.company_name || 'Source'} · Talent Acquisition`
               : `${searchTerm ? `${filteredCandidates.length} of ` : ''}${candidates.length} records · ${user?.company_name || 'Source'}`}
@@ -2695,6 +2704,14 @@ export default function SourceDashboard() {
       ) : currentTab === 'repo' ? (
         <div className="flex-1 overflow-y-auto custom-scrollbar">
           <ResumeRepo onBulkUpload={handleBulkUploadDirect} onViewProfile={(c) => setDrawerCandidate(c)} />
+        </div>
+      ) : currentTab === 'forecast' ? (
+        <div className="flex-1 overflow-y-auto custom-scrollbar">
+          <SkillsForecast
+            jobRoles={jobRoles}
+            onRoleCreated={() => fetchJobRoles()}
+            canManage={hasPermission(P.SOURCE_FORECAST_MANAGE) || hasPermission(P.SOURCE_JOBS_MANAGE)}
+          />
         </div>
       ) : currentTab === 'invite-status' ? (
         <div className="flex-1 flex items-center justify-center">

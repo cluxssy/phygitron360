@@ -307,3 +307,24 @@ def run_weekly_attendance_dashboard():
             send_weekly_dashboard_for_tenant(tenant_id=tenant_id, company_name=company_name)
         except Exception as e:
             print(f"Error sending weekly attendance dashboard for tenant {tenant_id}: {e}")
+
+
+async def run_weekly_market_pulse_sync():
+    """Weekly background job: sync global external market pulse and refresh active tenant forecasts."""
+    from backend.modules.source.services.market_pulse_service import MarketPulseService
+    from backend.modules.source.services.skill_forecast_service import SkillForecastService
+
+    try:
+        pulse_svc = MarketPulseService(tenant_id="public")
+        sync_res = await pulse_svc.sync_market_pulse(trigger_type="scheduled", recompute_tenant=False)
+        print(f"[MarketPulse] Scheduled sync completed: {sync_res.get('status')}", flush=True)
+    except Exception as e:
+        print(f"[MarketPulse] Scheduled global sync error: {e}", flush=True)
+        return
+
+    tenants = await asyncio.to_thread(get_active_tenants)
+    for tenant_id, _company_name in tenants:
+        try:
+            await asyncio.to_thread(SkillForecastService(tenant_id=tenant_id).recompute_forecasts)
+        except Exception as e:
+            print(f"[MarketPulse] Recompute failed for tenant {tenant_id}: {e}", flush=True)
