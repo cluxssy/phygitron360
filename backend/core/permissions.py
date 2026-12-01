@@ -143,6 +143,10 @@ class P:
     SOURCE_EVALUATIONS_MANAGE = "source.evaluations.manage"
     SOURCE_INTERVIEWS_MANAGE  = "source.interviews.manage"
 
+    # ── Source: Skills Forecasting ───────────────────────────────────────────
+    SOURCE_FORECAST_VIEW      = "source.forecast.view"
+    SOURCE_FORECAST_MANAGE    = "source.forecast.manage"
+
     # ── Verify: Assessment Central ───────────────────────────────────────────
     VERIFY_ASSESS_VIEW         = "verify.assessments.view"
     VERIFY_ASSESS_MANAGE       = "verify.assessments.manage"
@@ -212,6 +216,7 @@ DEFAULT_PERMISSIONS: Dict[str, List[str]] = {
         P.SOURCE_CANDIDATES_VIEW, P.SOURCE_CANDIDATES_MANAGE,
         P.SOURCE_OFFERS_VIEW, P.SOURCE_OFFERS_MANAGE, P.SOURCE_OFFERS_APPROVE,
         P.SOURCE_EVALUATIONS_MANAGE, P.SOURCE_INTERVIEWS_MANAGE,
+        P.SOURCE_FORECAST_VIEW, P.SOURCE_FORECAST_MANAGE,
         # Verify
         P.VERIFY_ASSESS_VIEW, P.VERIFY_ASSESS_MANAGE, P.VERIFY_ASSESS_ASSIGN,
         P.VERIFY_QUESTIONS_VIEW, P.VERIFY_QUESTIONS_MANAGE,
@@ -253,6 +258,7 @@ DEFAULT_PERMISSIONS: Dict[str, List[str]] = {
         P.SOURCE_CANDIDATES_VIEW, P.SOURCE_CANDIDATES_MANAGE,
         P.SOURCE_OFFERS_VIEW, P.SOURCE_OFFERS_MANAGE,
         P.SOURCE_EVALUATIONS_MANAGE, P.SOURCE_INTERVIEWS_MANAGE,
+        P.SOURCE_FORECAST_VIEW,
         # Verify
         P.VERIFY_ASSESS_VIEW, P.VERIFY_ASSESS_ASSIGN,
         P.VERIFY_QUESTIONS_VIEW, P.VERIFY_MONITORING_VIEW,

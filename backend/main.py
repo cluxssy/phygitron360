@@ -27,6 +27,7 @@ from fastapi import Depends
 from backend.modules.source.api.candidates import router as candidates_router
 from backend.modules.source.api.jobs import router as jobs_router
 from backend.modules.source.api.offers import router as offers_router
+from backend.modules.source.api.forecasting import router as forecasting_router
 
 from backend.modules.verify.api.builder import router as verify_builder_router
 from backend.modules.verify.api.assignments import router as verify_assignments_router
@@ -110,7 +111,12 @@ import asyncio
 from backend.modules.source.services.candidate_service import CandidateService
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from backend.core.scheduler_jobs import run_missed_clockout_check, run_bimonthly_report, run_weekly_attendance_dashboard
+from backend.core.scheduler_jobs import (
+    run_missed_clockout_check,
+    run_bimonthly_report,
+    run_weekly_attendance_dashboard,
+    run_weekly_market_pulse_sync,
+)
 
 scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
 
@@ -205,7 +211,9 @@ async def start_background_workers():
     # First, ensure the public schema and master tables exist (non-blocking)
     try:
         await asyncio.to_thread(create_tables, schema_name='public')
-        print("[Startup] Public schema migration OK", flush=True)
+        from backend.modules.source.repositories.forecast_repo import ForecastRepository
+        await asyncio.to_thread(ForecastRepository('public').ensure_public_baselines_seeded)
+        print("[Startup] Public schema migration & skill baselines OK", flush=True)
     except Exception as e:
         print(f"[Startup] Public schema migration FAILED: {e}", flush=True)
 
@@ -213,6 +221,7 @@ async def start_background_workers():
     scheduler.add_job(run_missed_clockout_check, CronTrigger(hour="17,21", minute=0))
     scheduler.add_job(run_bimonthly_report, CronTrigger(hour=9, minute=0))
     scheduler.add_job(run_weekly_attendance_dashboard, CronTrigger(day_of_week="tue", hour=14, minute=0))
+    scheduler.add_job(run_weekly_market_pulse_sync, CronTrigger(day_of_week="mon", hour=3, minute=0))
     scheduler.start()
 
     # Launch tenant migrations and workers asynchronously so port 8000 opens immediately
@@ -243,6 +252,7 @@ app.include_router(billing_router)
 app.include_router(candidates_router, dependencies=[Depends(require_module("source"))])
 app.include_router(jobs_router, dependencies=[Depends(require_module("source"))])
 app.include_router(offers_router, dependencies=[Depends(require_module("source"))])
+app.include_router(forecasting_router, dependencies=[Depends(require_module("source"))])
 
 app.include_router(verify_builder_router, dependencies=[Depends(require_module("verify"))])
 app.include_router(verify_assignments_router, dependencies=[Depends(require_module("verify"))])

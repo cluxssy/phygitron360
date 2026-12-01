@@ -170,6 +170,7 @@ function LayoutContent({ children }) {
         { label: 'Jobs', icon: Briefcase, search: '?tab=jobs' },
         { label: 'Directory', icon: Users, search: '?tab=directory' },
         { label: 'Upload Resume', icon: Upload, search: '?tab=upload' },
+        { label: 'Skills Forecast', icon: BarChart3, search: '?tab=forecast' },
       ],
     },
     {

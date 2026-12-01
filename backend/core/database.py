@@ -172,6 +172,81 @@ def create_tables(schema_name='public'):
                 )
             ''')
 
+            # --- Global Skills Market Intelligence (Shared across tenants) ---
+            cur.execute('''
+                CREATE TABLE IF NOT EXISTS global_skill_taxonomy (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    normalized_name TEXT UNIQUE NOT NULL,
+                    category TEXT NOT NULL,
+                    domain TEXT DEFAULT 'General',
+                    aliases JSONB DEFAULT '[]'::jsonb,
+                    lifecycle_stage TEXT DEFAULT 'stable',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_global_skill_norm ON global_skill_taxonomy(normalized_name)")
+
+            cur.execute('''
+                CREATE TABLE IF NOT EXISTS market_skill_baselines (
+                    id SERIAL PRIMARY KEY,
+                    skill_normalized TEXT NOT NULL,
+                    skill_display TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    demand_index DECIMAL(6, 2) DEFAULT 50.0,
+                    velocity_3m DECIMAL(6, 2) DEFAULT 0.0,
+                    velocity_6m DECIMAL(6, 2) DEFAULT 0.0,
+                    acceleration DECIMAL(6, 2) DEFAULT 0.0,
+                    trend_status TEXT DEFAULT 'stable',
+                    emerging_score DECIMAL(5, 2) DEFAULT 0.0,
+                    monthly_series JSONB DEFAULT '[]'::jsonb,
+                    evolving_from JSONB DEFAULT '[]'::jsonb,
+                    evolving_to JSONB DEFAULT '[]'::jsonb,
+                    adjacent_skills JSONB DEFAULT '[]'::jsonb,
+                    rationale TEXT,
+                    source TEXT DEFAULT 'esco_onet_market_baseline',
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(skill_normalized)
+                )
+            ''')
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_market_skill_domain ON market_skill_baselines(domain)")
+
+            cur.execute('''
+                CREATE TABLE IF NOT EXISTS market_pulse_runs (
+                    id SERIAL PRIMARY KEY,
+                    trigger_type TEXT DEFAULT 'manual',
+                    sources_attempted JSONB DEFAULT '[]'::jsonb,
+                    sources_succeeded JSONB DEFAULT '[]'::jsonb,
+                    source_details JSONB DEFAULT '{}'::jsonb,
+                    skills_updated INTEGER DEFAULT 0,
+                    new_emerging_discovered INTEGER DEFAULT 0,
+                    status TEXT DEFAULT 'running',
+                    error_summary TEXT,
+                    started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TIMESTAMP
+                )
+            ''')
+
+            cur.execute('''
+                CREATE TABLE IF NOT EXISTS market_emerging_signals (
+                    id SERIAL PRIMARY KEY,
+                    skill_normalized TEXT UNIQUE NOT NULL,
+                    skill_display TEXT NOT NULL,
+                    domain TEXT DEFAULT 'AI & Data',
+                    signal_source TEXT NOT NULL,
+                    signal_score DECIMAL(5, 2) DEFAULT 50.0,
+                    mention_count INTEGER DEFAULT 1,
+                    sample_context TEXT,
+                    esco_uri TEXT,
+                    promoted_to_taxonomy BOOLEAN DEFAULT FALSE,
+                    first_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_seen_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_emerging_sig_score ON market_emerging_signals(signal_score DESC)")
+
 
         # 1) Employees Table
         cur.execute('''
@@ -388,6 +463,9 @@ def create_tables(schema_name='public'):
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
+        cur.execute("ALTER TABLE skill_taxonomy ADD COLUMN IF NOT EXISTS domain TEXT DEFAULT 'General'")
+        cur.execute("ALTER TABLE skill_taxonomy ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'internal'")
+        cur.execute("ALTER TABLE skill_taxonomy ADD COLUMN IF NOT EXISTS is_emerging BOOLEAN DEFAULT FALSE")
 
         # 3.0.2) Skill Graph Edges
         cur.execute('''
@@ -400,6 +478,62 @@ def create_tables(schema_name='public'):
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
+        cur.execute("ALTER TABLE skill_graph_edges ADD COLUMN IF NOT EXISTS weight DECIMAL(5, 4) DEFAULT 0.5000")
+        cur.execute("ALTER TABLE skill_graph_edges ADD COLUMN IF NOT EXISTS evidence_count INTEGER DEFAULT 1")
+        try:
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_graph_unique ON skill_graph_edges(from_skill_id, to_skill_id, relation)")
+        except Exception:
+            pass
+
+        # 3.0.2.a) Tenant Skill Demand Time-Series
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS skill_demand_timeseries (
+                id SERIAL PRIMARY KEY,
+                month_year VARCHAR(7) NOT NULL,
+                skill_normalized TEXT NOT NULL,
+                skill_display TEXT NOT NULL,
+                category TEXT DEFAULT 'General',
+                jd_demand_count INTEGER DEFAULT 0,
+                jd_demand_share DECIMAL(7, 4) DEFAULT 0.0,
+                candidate_supply_count INTEGER DEFAULT 0,
+                hired_count INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(month_year, skill_normalized)
+            )
+        ''')
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_skill_ts_month ON skill_demand_timeseries(month_year)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_skill_ts_norm ON skill_demand_timeseries(skill_normalized)")
+
+        # 3.0.2.b) Tenant Skill Forecasts Cache
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS skill_forecasts (
+                id SERIAL PRIMARY KEY,
+                skill_normalized TEXT NOT NULL,
+                skill_display TEXT NOT NULL,
+                category TEXT DEFAULT 'General',
+                domain TEXT DEFAULT 'General',
+                horizon_months INTEGER NOT NULL DEFAULT 6,
+                current_supply INTEGER DEFAULT 0,
+                internal_workforce_supply INTEGER DEFAULT 0,
+                active_jd_demand INTEGER DEFAULT 0,
+                current_demand_index DECIMAL(6, 2) DEFAULT 0.0,
+                projected_demand_index DECIMAL(6, 2) DEFAULT 0.0,
+                demand_delta_pct DECIMAL(6, 2) DEFAULT 0.0,
+                market_velocity DECIMAL(6, 2) DEFAULT 0.0,
+                internal_velocity DECIMAL(6, 2) DEFAULT 0.0,
+                acceleration DECIMAL(6, 2) DEFAULT 0.0,
+                scarcity_risk DECIMAL(5, 2) DEFAULT 0.0,
+                trend_status TEXT DEFAULT 'stable',
+                confidence_score DECIMAL(5, 2) DEFAULT 0.0,
+                recommended_action TEXT DEFAULT 'buy',
+                adjacent_supply_count INTEGER DEFAULT 0,
+                forecast_series JSONB DEFAULT '[]'::jsonb,
+                explanation TEXT,
+                computed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(skill_normalized, horizon_months)
+            )
+        ''')
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_skill_forecasts_horizon ON skill_forecasts(horizon_months)")
 
         # 3.0.3) Job Roles
         cur.execute('''
