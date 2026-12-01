@@ -110,7 +110,7 @@ import asyncio
 from backend.modules.source.services.candidate_service import CandidateService
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from backend.core.scheduler_jobs import run_missed_clockout_check, run_bimonthly_report
+from backend.core.scheduler_jobs import run_missed_clockout_check, run_bimonthly_report, run_weekly_attendance_dashboard
 
 scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
 
@@ -212,6 +212,7 @@ async def start_background_workers():
     # Start APScheduler tasks
     scheduler.add_job(run_missed_clockout_check, CronTrigger(hour="17,21", minute=0))
     scheduler.add_job(run_bimonthly_report, CronTrigger(hour=9, minute=0))
+    scheduler.add_job(run_weekly_attendance_dashboard, CronTrigger(day_of_week="tue", hour=14, minute=0))
     scheduler.start()
 
     # Launch tenant migrations and workers asynchronously so port 8000 opens immediately

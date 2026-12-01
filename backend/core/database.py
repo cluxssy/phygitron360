@@ -1547,6 +1547,30 @@ def create_tables(schema_name='public'):
             )
         ''')
 
+        # --- Weekly Attendance Dashboard Log Table ---
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS weekly_report_log (
+                id SERIAL PRIMARY KEY,
+                year INTEGER NOT NULL,
+                iso_week INTEGER NOT NULL,
+                sent_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(year, iso_week)
+            )
+        ''')
+
+        # --- Per-Tenant Notification Settings Table ---
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS notification_settings (
+                event_key TEXT PRIMARY KEY,
+                email_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                in_app_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                recipient_roles TEXT[] NOT NULL DEFAULT '{}'::text[],
+                custom_emails TEXT[] NOT NULL DEFAULT '{}'::text[],
+                updated_by TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+
         # --- Alterations and Indexes ---
         cur.execute("ALTER TABLE leaves ADD COLUMN IF NOT EXISTS is_retroactive BOOLEAN DEFAULT FALSE")
         cur.execute("ALTER TABLE attendance_corrections ADD COLUMN IF NOT EXISTS correction_type TEXT")

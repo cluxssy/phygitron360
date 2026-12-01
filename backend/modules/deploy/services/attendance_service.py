@@ -239,6 +239,42 @@ class AttendanceService:
             
         return balance
 
+    def _calculate_leave_days(self, start_date_str: str, end_date_str: str,
+                              start_day_type: str = "Full Day", end_day_type: str = "Full Day") -> float:
+        d1 = datetime.strptime(start_date_str, '%Y-%m-%d')
+        d2 = datetime.strptime(end_date_str, '%Y-%m-%d')
+        if d2 < d1:
+            return 0.0
+
+        holidays = self.holiday_repo.get_holidays_in_range(start_date_str, end_date_str, self.tenant_id)
+        holiday_dates = {h['date']: h for h in holidays} if isinstance(holidays, list) else {}
+
+        curr = d1
+        days = 0.0
+        while curr <= d2:
+            d_str = curr.strftime('%Y-%m-%d')
+            is_weekend = curr.weekday() >= 5
+            is_holiday = d_str in holiday_dates
+
+            if not is_weekend and not is_holiday:
+                if d1 == d2:
+                    if start_day_type in ["First Half", "Second Half"]:
+                        days += 0.5
+                    else:
+                        days += 1.0
+                else:
+                    day_val = 1.0
+                    if curr == d1 and start_day_type == "Second Half":
+                        day_val = 0.5
+                    elif curr == d2 and end_day_type == "First Half":
+                        day_val = 0.5
+                    days += day_val
+            elif is_holiday and holiday_dates[d_str].get('is_half_day'):
+                days += 0.5
+            curr += timedelta(days=1)
+
+        return max(0.0, days)
+
     def apply_leave(self, employee_code: str, req: LeaveRequest, user_role: str = 'Employee'):
         # 1. Date Validation
         try:
@@ -253,40 +289,9 @@ class AttendanceService:
         # Check for overlaps
         if self.repo.check_overlapping_leaves(employee_code, req.start_date, req.end_date, self.tenant_id):
             raise ValueError("Leave dates overlap with an existing leave request.")
-            
-
-        # Fetch declared company holidays in range
-        holidays = self.holiday_repo.get_holidays_in_range(req.start_date, req.end_date, self.tenant_id)
-        holiday_dates = {h['date']: h for h in holidays}
 
         # Calculate working days (exclude weekends and full holidays)
-        curr = d1
-        days = 0.0
-        while curr <= d2:
-            d_str = curr.strftime('%Y-%m-%d')
-            is_weekend = curr.weekday() >= 5
-            is_holiday = d_str in holiday_dates
-
-            if not is_weekend and not is_holiday:
-                if d1 == d2:
-                    if req.start_day_type in ["First Half", "Second Half"]:
-                        days += 0.5
-                    else:
-                        days += 1.0
-                else:
-                    day_val = 1.0
-                    if curr == d1 and req.start_day_type == "Second Half":
-                        day_val = 0.5
-                    elif curr == d2 and req.end_day_type == "First Half":
-                        day_val = 0.5
-                    days += day_val
-            elif is_holiday and holiday_dates[d_str].get('is_half_day'):
-                # Half-day holiday only discounts half a day
-                days += 0.5
-            curr += timedelta(days=1)
-
-        if days < 0:
-            days = 0.0
+        days = self._calculate_leave_days(req.start_date, req.end_date, req.start_day_type, req.end_day_type)
         
         # 2. Status Determination
         status = 'Approved' if user_role == 'super_admin' else 'Pending'
@@ -437,6 +442,97 @@ class AttendanceService:
 
         return {"success": True, "message": f"Leave has been {action}"}
 
+    def _restore_leave_quota(self, employee_code: str, days: float) -> None:
+        """Restores leave quota (extended leaves first, then used leaves)."""
+        if days <= 0:
+            return
+        balance = self.get_leave_balance(employee_code)
+        extended_leaves = float(balance.get('extended_leaves') or 0.0)
+        used_leaves = float(balance.get('used_leaves') or 0.0)
+
+        ext_to_revert = min(days, extended_leaves)
+        used_to_revert = min(max(0.0, days - ext_to_revert), used_leaves)
+        self.repo.revert_leave_balance(employee_code, used_to_revert, ext_to_revert, self.tenant_id)
+
+    def _remove_day_from_leave(self, employee_code: str, target_date_str: str, reason_note: str) -> Optional[Dict[str, Any]]:
+        """
+        Cancels or trims/splits any active (Pending or Approved) leave covering target_date_str
+        when the employee actually worked on that day. Restores quota for Approved leaves.
+        """
+        leaves = self.repo.get_leaves_covering_date(employee_code, target_date_str, self.tenant_id)
+        if not leaves or not isinstance(leaves, list):
+            return None
+
+        target_dt = datetime.strptime(target_date_str, '%Y-%m-%d').date()
+        total_restored = 0.0
+        adjusted_leaves = []
+
+        for leave in leaves:
+            l_id = leave['id']
+            l_status = leave.get('status')
+            l_start = leave['start_date']
+            l_end = leave['end_date']
+            old_dur = float(leave.get('duration_days') or 0.0)
+            s_type = leave.get('start_day_type') or 'Full Day'
+            e_type = leave.get('end_day_type') or 'Full Day'
+
+            d_start = datetime.strptime(l_start, '%Y-%m-%d').date()
+            d_end = datetime.strptime(l_end, '%Y-%m-%d').date()
+            quota_to_restore = 0.0
+
+            if d_start == d_end == target_dt:
+                self.repo.update_leave_status(l_id, 'Cancelled', reason_note, self.tenant_id)
+                quota_to_restore = old_dur
+            elif target_dt == d_start:
+                new_start = (target_dt + timedelta(days=1)).strftime('%Y-%m-%d')
+                new_dur = self._calculate_leave_days(new_start, l_end, 'Full Day', e_type)
+                if new_dur <= 0:
+                    self.repo.update_leave_status(l_id, 'Cancelled', reason_note, self.tenant_id)
+                    quota_to_restore = old_dur
+                else:
+                    self.repo.update_leave_range(l_id, new_start, l_end, new_dur, 'Full Day', e_type, self.tenant_id)
+                    quota_to_restore = max(0.0, old_dur - new_dur)
+            elif target_dt == d_end:
+                new_end = (target_dt - timedelta(days=1)).strftime('%Y-%m-%d')
+                new_dur = self._calculate_leave_days(l_start, new_end, s_type, 'Full Day')
+                if new_dur <= 0:
+                    self.repo.update_leave_status(l_id, 'Cancelled', reason_note, self.tenant_id)
+                    quota_to_restore = old_dur
+                else:
+                    self.repo.update_leave_range(l_id, l_start, new_end, new_dur, s_type, 'Full Day', self.tenant_id)
+                    quota_to_restore = max(0.0, old_dur - new_dur)
+            else:
+                left_end = (target_dt - timedelta(days=1)).strftime('%Y-%m-%d')
+                right_start = (target_dt + timedelta(days=1)).strftime('%Y-%m-%d')
+                left_dur = self._calculate_leave_days(l_start, left_end, s_type, 'Full Day')
+                right_dur = self._calculate_leave_days(right_start, l_end, 'Full Day', e_type)
+
+                if left_dur > 0 and right_dur > 0:
+                    self.repo.update_leave_range(l_id, l_start, left_end, left_dur, s_type, 'Full Day', self.tenant_id)
+                    self.repo.create_leave_request(
+                        employee_code, right_start, l_end, right_dur,
+                        'Full Day', e_type, leave['leave_type'], leave.get('reason') or '',
+                        l_status, self.tenant_id
+                    )
+                    quota_to_restore = max(0.0, old_dur - (left_dur + right_dur))
+                elif left_dur > 0:
+                    self.repo.update_leave_range(l_id, l_start, left_end, left_dur, s_type, 'Full Day', self.tenant_id)
+                    quota_to_restore = max(0.0, old_dur - left_dur)
+                elif right_dur > 0:
+                    self.repo.update_leave_range(l_id, right_start, l_end, right_dur, 'Full Day', e_type, self.tenant_id)
+                    quota_to_restore = max(0.0, old_dur - right_dur)
+                else:
+                    self.repo.update_leave_status(l_id, 'Cancelled', reason_note, self.tenant_id)
+                    quota_to_restore = old_dur
+
+            if l_status == 'Approved' and quota_to_restore > 0:
+                self._restore_leave_quota(employee_code, quota_to_restore)
+                total_restored += quota_to_restore
+
+            adjusted_leaves.append({"id": l_id, "leave_type": leave.get('leave_type'), "previous_status": l_status})
+
+        return {"adjusted_leaves": adjusted_leaves, "restored_days": total_restored}
+
     def cancel_leave(self, leave_id: int, user: Dict[str, Any], reason: Optional[str] = None) -> Dict[str, Any]:
         leave = self.repo.get_leave_by_id(leave_id, self.tenant_id)
         if not leave:
@@ -469,13 +565,7 @@ class AttendanceService:
         # If leave was Approved, management can cancel it, and we restore quota balance!
         if current_status == 'Approved':
             days = float(leave.get('duration_days') or 0.0)
-            balance = self.get_leave_balance(leave['employee_code'])
-            extended_leaves = float(balance.get('extended_leaves') or 0.0)
-            used_leaves = float(balance.get('used_leaves') or 0.0)
-
-            ext_to_revert = min(days, extended_leaves)
-            used_to_revert = min(max(0.0, days - ext_to_revert), used_leaves)
-            self.repo.revert_leave_balance(leave['employee_code'], used_to_revert, ext_to_revert, self.tenant_id)
+            self._restore_leave_quota(leave['employee_code'], days)
 
         cancellation_note = reason or ("Cancelled by employee" if is_owner and not (is_direct_manager or is_admin) else "Cancelled by management")
         self.repo.update_leave_status(leave_id, 'Cancelled', cancellation_note, self.tenant_id)
@@ -706,15 +796,42 @@ class AttendanceService:
             self.tenant_id,
             clock_out_date=clock_out_date
         )
+
+        # 3. Override/cancel any overlapping leave if requested (default True when logging work)
+        leave_adj = None
+        if getattr(req, 'cancel_overlapping_leave', True) and req.clock_in:
+            leave_adj = self._remove_day_from_leave(
+                req.employee_code,
+                req.date,
+                "Overridden by management attendance edit"
+            )
+
+        msg = "Attendance record synchronized"
+        notif_msg = f"Your attendance record for {req.date} has been updated by management (status: {status})."
+        if leave_adj and leave_adj.get('adjusted_leaves'):
+            restored = leave_adj.get('restored_days', 0.0)
+            if restored > 0:
+                msg += f" Overlapping leave adjusted and {restored:g} day(s) quota restored."
+                notif_msg += f" Your overlapping leave was adjusted and {restored:g} day(s) quota restored."
+            else:
+                msg += " Overlapping pending leave was cancelled/adjusted."
+                notif_msg += " Your overlapping pending leave was adjusted."
+
         # Notify the affected employee that their record was modified
         add_notification(
             title="Attendance Record Updated",
-            message=f"Your attendance record for {req.date} has been updated by admin (status: {status}).",
+            message=notif_msg,
             employee_code=req.employee_code,
             n_type="Info",
             tenant_id=self.tenant_id
         )
-        return {"success": True, "message": "Attendance record synchronized", "status": status}
+        return {
+            "success": True,
+            "message": msg,
+            "status": status,
+            "leave_adjusted": bool(leave_adj and leave_adj.get('adjusted_leaves')),
+            "restored_days": leave_adj.get('restored_days', 0.0) if leave_adj else 0.0
+        }
 
     def check_and_trigger_missed_clockout_reminders(self) -> Dict[str, Any]:
         """
@@ -793,24 +910,37 @@ class AttendanceService:
                     emp_name = record.get('employee_name')
                     clockin_time = record.get('clock_in')
                     att_date = record.get('date')
-                    
-                    if to_email:
+
+                    from backend.core.notification_settings import get_tenant_notification_setting
+                    n_cfg = get_tenant_notification_setting(self.tenant_id, "missed_clockout_reminder")
+                    roles_cfg = n_cfg.get("recipient_roles", ["employee"])
+
+                    if n_cfg.get("email_enabled", True):
                         from backend.core.email_service_extended import send_clockout_reminder_email
                         import os
                         company = os.getenv("COMPANY_NAME", self.tenant_id)
-                        try:
-                            send_clockout_reminder_email(to_email, emp_name, str(clockin_time), str(att_date), company_name=company)
-                        except Exception as mail_err:
-                            logger.warning(f"Clockout reminder email failed for {record.get('employee_code')} (non-blocking): {mail_err}")
-                        
+                        recipients = []
+                        if "employee" in roles_cfg and to_email:
+                            recipients.append(to_email)
+                        for ce in n_cfg.get("custom_emails", []):
+                            if ce not in recipients:
+                                recipients.append(ce)
+                        for rec_email in recipients:
+                            try:
+                                send_clockout_reminder_email(rec_email, emp_name, str(clockin_time), str(att_date), company_name=company)
+                            except Exception as mail_err:
+                                logger.warning(f"Clockout reminder email failed for {record.get('employee_code')} (non-blocking): {mail_err}")
+
                     # Trigger in-app notification
-                    add_notification(
-                        title="Missed Clock-Out",
-                        message=f"You forgot to clock out on {att_date}. Please submit a correction request.",
-                        employee_code=record['employee_code'],
-                        n_type="Alert",
-                        tenant_id=self.tenant_id
-                    )
+                    if "employee" in roles_cfg:
+                        add_notification(
+                            title="Missed Clock-Out",
+                            message=f"You forgot to clock out on {att_date}. Please submit a correction request.",
+                            employee_code=record['employee_code'],
+                            n_type="Alert",
+                            tenant_id=self.tenant_id,
+                            event_key="missed_clockout_reminder"
+                        )
                     
                     self.repo.upsert_attendance_reminder(record['id'], record['employee_code'], now_local.replace(tzinfo=None), self.tenant_id)
                     reminders_sent += 1
@@ -878,17 +1008,23 @@ class AttendanceService:
         holidays_in_window = self.holiday_repo.get_holidays_in_range(window_start_str, window_end_str, self.tenant_id)
         holidays_map = {h['date']: h for h in holidays_in_window}
 
-        # Fetch approved leaves for the employee
+        # Fetch approved and pending leaves for the employee
         leaves = self.repo.get_employee_leaves(employee_code, self.tenant_id)
         approved_leaves = {}
+        pending_leaves = {}
         for l in leaves:
-            if l.get('status') == 'Approved':
+            l_status = l.get('status')
+            if l_status in ('Approved', 'Pending'):
                 try:
                     ld1 = datetime.strptime(l['start_date'], '%Y-%m-%d').date()
                     ld2 = datetime.strptime(l['end_date'], '%Y-%m-%d').date()
                     curr_l = ld1
                     while curr_l <= ld2:
-                        approved_leaves[curr_l.strftime('%Y-%m-%d')] = l
+                        d_key = curr_l.strftime('%Y-%m-%d')
+                        if l_status == 'Approved':
+                            approved_leaves[d_key] = l
+                        else:
+                            pending_leaves[d_key] = l
                         curr_l += timedelta(days=1)
                 except Exception:
                     continue
@@ -916,8 +1052,20 @@ class AttendanceService:
             is_half_day = bool(h_info.get('is_half_day')) if h_info else False
 
             l_info = approved_leaves.get(d_str)
+            p_l_info = pending_leaves.get(d_str)
+            active_leave = l_info or p_l_info
             is_leave = bool(l_info)
-            leave_type = l_info.get('leave_type') if l_info else None
+            leave_type = active_leave.get('leave_type') if active_leave else None
+            leave_info = {
+                'id': active_leave.get('id'),
+                'leave_type': active_leave.get('leave_type'),
+                'status': active_leave.get('status'),
+                'start_date': active_leave.get('start_date'),
+                'end_date': active_leave.get('end_date'),
+                'duration_days': active_leave.get('duration_days'),
+                'start_day_type': active_leave.get('start_day_type'),
+                'end_day_type': active_leave.get('end_day_type'),
+            } if active_leave else None
 
             if doj and d < doj:
                 track = 'before_join'
@@ -978,7 +1126,8 @@ class AttendanceService:
                 'holiday_type': holiday_type,
                 'is_half_day': is_half_day,
                 'is_leave': is_leave,
-                'leave_type': leave_type
+                'leave_type': leave_type,
+                'leave_info': leave_info
             })
 
         return {
@@ -1032,6 +1181,21 @@ class AttendanceService:
             is_half = bool(h.get('is_half_day'))
             if not is_restricted and not is_half:
                 raise ValueError(f"Attendance logging is disabled for {date_str} as it is a declared Company Holiday ({h['name']}).")
+
+        # Check overlapping leaves on this date
+        covering_leaves = self.repo.get_leaves_covering_date(employee_code, date_str, self.tenant_id)
+        if isinstance(covering_leaves, list) and covering_leaves:
+            if any(l.get('status') == 'Approved' for l in covering_leaves):
+                raise ValueError(
+                    "This date has an approved leave. Please submit a correction request for manager approval "
+                    "to override the leave and log attendance."
+                )
+            # Pending leave: employee can self-override by logging attendance (cancels/trims the pending leave)
+            self._remove_day_from_leave(
+                employee_code,
+                date_str,
+                "Cancelled/adjusted by employee self-service attendance log"
+            )
 
         # Determine clock_out_date and validate duration
         clock_out_date = date_str
@@ -1115,7 +1279,12 @@ class AttendanceService:
             if not is_restricted and not is_half:
                 raise ValueError(f"Attendance logging is disabled for {date_str} as it is a declared Company Holiday ({h['name']}).")
 
-        if self._is_self_service_date(target_date, today):
+        covering_leaves = self.repo.get_leaves_covering_date(employee_code, date_str, self.tenant_id)
+        has_approved_leave = isinstance(covering_leaves, list) and any(
+            l.get('status') == 'Approved' for l in covering_leaves
+        )
+
+        if self._is_self_service_date(target_date, today) and not has_approved_leave:
             raise ValueError(
                 "This date is still within the self-service window. "
                 "Please use the self-service correction instead."
@@ -1142,43 +1311,58 @@ class AttendanceService:
             clock_out_date=clock_out_date
         )
 
+        from backend.core.notification_settings import get_tenant_notification_setting
+        corr_cfg = get_tenant_notification_setting(self.tenant_id, "attendance_correction_request")
+        corr_roles = corr_cfg.get("recipient_roles", ["manager", "employee"])
+
         # Notify manager
         manager_code = self.repo.get_manager_code(employee_code, self.tenant_id)
         if manager_code:
-            add_notification(
-                title="Attendance Correction Request",
-                message=f"Employee {employee_code} has submitted a correction request for {date_str}.",
-                employee_code=manager_code,
-                n_type="AdminAlert",
-                tenant_id=self.tenant_id
-            )
-            manager_email = self.repo.get_employee_email(manager_code, self.tenant_id)
-            if manager_email:
+            if "manager" in corr_roles:
+                add_notification(
+                    title="Attendance Correction Request",
+                    message=f"Employee {employee_code} has submitted a correction request for {date_str}.",
+                    employee_code=manager_code,
+                    n_type="AdminAlert",
+                    tenant_id=self.tenant_id,
+                    event_key="attendance_correction_request"
+                )
+            if corr_cfg.get("email_enabled", True):
+                manager_email = self.repo.get_employee_email(manager_code, self.tenant_id)
                 employee_name = self.repo.get_employee_name(employee_code, self.tenant_id)
                 manager_name = self.repo.get_employee_name(manager_code, self.tenant_id)
                 from backend.core.email_service_extended import send_attendance_correction_request_email
                 import os
                 company = os.getenv("COMPANY_NAME", self.tenant_id)
-                try:
-                    send_attendance_correction_request_email(
-                        to_email=manager_email,
-                        manager_name=manager_name or "Manager",
-                        employee_name=f"{employee_name} ({employee_code})",
-                        date=f"{date_str} (Requested times: {clock_in or 'N/A'} → {clock_out or 'N/A'})",
-                        reason=reason,
-                        company_name=company
-                    )
-                except Exception as mail_err:
-                    logger.warning(f"Correction request email to manager {manager_code} failed (non-blocking): {mail_err}")
+                recipients = []
+                if "manager" in corr_roles and manager_email:
+                    recipients.append(manager_email)
+                for ce in corr_cfg.get("custom_emails", []):
+                    if ce not in recipients:
+                        recipients.append(ce)
+                for rec_email in recipients:
+                    try:
+                        send_attendance_correction_request_email(
+                            to_email=rec_email,
+                            manager_name=manager_name or "Manager",
+                            employee_name=f"{employee_name} ({employee_code})",
+                            date=f"{date_str} (Requested times: {clock_in or 'N/A'} → {clock_out or 'N/A'})",
+                            reason=reason,
+                            company_name=company
+                        )
+                    except Exception as mail_err:
+                        logger.warning(f"Correction request email to manager {manager_code} failed (non-blocking): {mail_err}")
 
         # Confirm to employee
-        add_notification(
-            title="Correction Request Submitted",
-            message=f"Your correction request for {date_str} has been submitted and is pending manager approval.",
-            employee_code=employee_code,
-            n_type="Info",
-            tenant_id=self.tenant_id
-        )
+        if "employee" in corr_roles:
+            add_notification(
+                title="Correction Request Submitted",
+                message=f"Your correction request for {date_str} has been submitted and is pending manager approval.",
+                employee_code=employee_code,
+                n_type="Info",
+                tenant_id=self.tenant_id,
+                event_key="attendance_correction_request"
+            )
         return {"success": True, "message": "Correction request submitted successfully"}
 
     def get_my_corrections(self, employee_code: str):
@@ -1193,7 +1377,21 @@ class AttendanceService:
             else:
                 return []
         manager_code = employee_code if role == 'manager' else None
-        return self.repo.get_pending_correction_requests(manager_code, self.tenant_id)
+        requests = self.repo.get_pending_correction_requests(manager_code, self.tenant_id)
+        if isinstance(requests, list):
+            for req in requests:
+                covering = self.repo.get_leaves_covering_date(req['employee_code'], req['date'], self.tenant_id)
+                if isinstance(covering, list) and covering:
+                    l = covering[0]
+                    req['overlapping_leave'] = {
+                        'id': l.get('id'),
+                        'leave_type': l.get('leave_type'),
+                        'status': l.get('status'),
+                        'start_date': l.get('start_date'),
+                        'end_date': l.get('end_date'),
+                        'duration_days': l.get('duration_days'),
+                    }
+        return requests
 
     def approve_reject_correction_request(self, correction_id: int, action: str,
                                           rejection_reason: Optional[str],
@@ -1262,16 +1460,33 @@ class AttendanceService:
             if att:
                 self.repo.clear_reminders_for_attendance(att['id'], self.tenant_id)
 
+            # Cancel/trim any overlapping Pending or Approved leave on this date and restore quota if Approved
+            leave_adj = self._remove_day_from_leave(
+                emp_code,
+                date,
+                "Overridden by approved attendance correction"
+            )
+        else:
+            leave_adj = None
+
+        extra_msg = ""
+        if action == 'Approved' and leave_adj and leave_adj.get('adjusted_leaves'):
+            restored = leave_adj.get('restored_days', 0.0)
+            if restored > 0:
+                extra_msg = f" Overlapping leave was adjusted and {restored:g} day(s) quota restored."
+            else:
+                extra_msg = " Overlapping pending leave was cancelled/adjusted."
+
         # Notify employee of the decision
         add_notification(
             title=f"Correction Request {action}",
-            message=f"Your attendance correction request for {correction['date']} has been {action.lower()}.",
+            message=f"Your attendance correction request for {correction['date']} has been {action.lower()}.{extra_msg}",
             employee_code=correction['employee_code'],
             n_type="Success" if action == 'Approved' else "Alert",
             tenant_id=self.tenant_id
         )
 
-        return {"success": True, "message": f"Correction request has been {action.lower()}"}
+        return {"success": True, "message": f"Correction request has been {action.lower()}{extra_msg}"}
 
     def get_attendance_report(self, start_date: str, end_date: str, manager_code: Optional[str] = None):
         """Fetch attendance report for any arbitrary date range (start_date to end_date)."""
@@ -1440,6 +1655,93 @@ class AttendanceService:
         start_date = f"{year}-{month:02d}-{start_day:02d}"
         end_date = f"{year}-{month:02d}-{end_day:02d}"
         return self.get_attendance_report(start_date, end_date, manager_code)
+
+    def get_weekly_dashboard_summary(
+        self,
+        reference_date: Optional[datetime] = None,
+        manager_code: Optional[str] = None,
+        num_weeks: int = 4,
+    ) -> Dict[str, Any]:
+        """
+        Compute the Weekly Attendance Dashboard table (trailing `num_weeks` completed weeks)
+        plus the list of defaulters (employees with missing attendance) for the latest week.
+        """
+        ref = (reference_date or datetime.now(_IST)).date()
+        # Most recent completed Sunday before `ref` (weekday: Mon=0..Sun=6)
+        days_since_sunday = (ref.weekday() + 1) % 7
+        if days_since_sunday == 0:
+            days_since_sunday = 7
+        latest_sunday = ref - timedelta(days=days_since_sunday)
+
+        rows: List[Dict[str, Any]] = []
+        latest_defaulters: List[Dict[str, Any]] = []
+        latest_week_meta: Optional[Dict[str, Any]] = None
+
+        # Build oldest -> newest so table reads chronologically (e.g. Wk 49, Wk 50, Wk 51, Wk 52)
+        for offset in range(num_weeks - 1, -1, -1):
+            week_end = latest_sunday - timedelta(days=offset * 7)
+            week_start = week_end - timedelta(days=6)
+            start_str = week_start.strftime("%Y-%m-%d")
+            end_str = week_end.strftime("%Y-%m-%d")
+
+            report = self.get_attendance_report(start_str, end_str, manager_code=manager_code)
+            total_employees = len(report)
+            leave_applied = 0
+            attendance_logged = 0
+            attendance_missing = 0
+            week_defaulters: List[Dict[str, Any]] = []
+
+            for emp in report:
+                stats = emp.get("stats", {})
+                has_leave = float(stats.get("leave", 0)) > 0
+                has_logged = (float(stats.get("present", 0)) + float(stats.get("half_day", 0))) > 0
+                absent_days = float(stats.get("absent", 0))
+
+                if has_leave:
+                    leave_applied += 1
+                if has_logged:
+                    attendance_logged += 1
+                if absent_days > 0:
+                    attendance_missing += 1
+                    missing_dates = [
+                        d.get("date")
+                        for d in emp.get("days", [])
+                        if d.get("status") == "Absent" and d.get("date")
+                    ]
+                    week_defaulters.append({
+                        "name": emp.get("name") or emp.get("code"),
+                        "code": emp.get("code"),
+                        "team": emp.get("team") or "",
+                        "designation": emp.get("designation") or "",
+                        "missing_days": int(absent_days) if absent_days.is_integer() else absent_days,
+                        "missing_dates": missing_dates,
+                    })
+
+            iso_year, iso_week, _ = week_start.isocalendar()
+            quarter = f"Q{((week_start.month - 1) // 3) + 1}"
+            row_entry = {
+                "quarter": quarter,
+                "week_label": f"Wk {iso_week}",
+                "iso_year": iso_year,
+                "iso_week": iso_week,
+                "start_date": start_str,
+                "end_date": end_str,
+                "total_employees": total_employees,
+                "leave_applied": leave_applied,
+                "attendance_logged": attendance_logged,
+                "attendance_missing": attendance_missing,
+            }
+            rows.append(row_entry)
+
+            if offset == 0:
+                latest_defaulters = week_defaulters
+                latest_week_meta = row_entry
+
+        return {
+            "rows": rows,
+            "latest_week": latest_week_meta,
+            "defaulters": latest_defaulters,
+        }
 
     def get_company_name(self) -> str:
         return self.repo.get_company_name(self.tenant_id)

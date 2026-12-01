@@ -320,7 +320,8 @@ def update_employee(employee_code: str, data: dict = Body(...), current_user: di
                 message="Your employee profile has been updated by admin.",
                 employee_code=employee_code,
                 n_type="Info",
-                tenant_id=tenant_id
+                tenant_id=tenant_id,
+                event_key="profile_edit_requests"
             )
         return result
     except Exception as e:
@@ -571,7 +572,8 @@ def offboard_employee(employee_code: str, data: OffboardRequest, current_user: d
             message="Your offboarding process has been initiated. Please complete any pending exit formalities and return company assets.",
             employee_code=employee_code,
             n_type="Alert",
-            tenant_id=tenant_id
+            tenant_id=tenant_id,
+            event_key="offboarding_initiated"
         )
         return result
     except Exception as e:

@@ -178,9 +178,12 @@ class AssignmentService:
                 env_base = os.getenv("APP_BASE_URL")
                 portal_link = f"{env_base.rstrip('/')}/verify" if env_base else "https://app.phygitron.com/verify"
 
+            from backend.core.notification_settings import get_tenant_notification_setting
+            asm_cfg = get_tenant_notification_setting(self.tenant_id, "assessment_assigned")
+
             for uid in new_uids:
                 u_info = self.repo.get_user_info(uid)
-                if u_info and u_info.get("email"):
+                if asm_cfg.get("email_enabled", True) and u_info and u_info.get("email"):
                     c_name = u_info.get("name")
                     if not c_name and u_info.get("email"):
                         raw_handle = u_info["email"].split("@")[0]
@@ -203,7 +206,8 @@ class AssignmentService:
                     message=f"You have been assigned: {asm_title}. Please complete it before the deadline.",
                     user_id=uid,
                     n_type="Alert",
-                    tenant_id=self.tenant_id
+                    tenant_id=self.tenant_id,
+                    event_key="assessment_assigned"
                 )
         except Exception as e:
             logger.warning(f"Assessment notification failed (non-blocking): {e}")

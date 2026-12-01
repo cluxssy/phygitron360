@@ -206,7 +206,8 @@ class PayrollService:
                     ),
                     employee_code=rec['employee_code'],
                     n_type="Success",
-                    tenant_id=self.tenant_id
+                    tenant_id=self.tenant_id,
+                    event_key="payroll_payslip_available"
                 )
                 success_count += 1
             except Exception as e:

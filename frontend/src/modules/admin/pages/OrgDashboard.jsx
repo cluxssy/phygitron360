@@ -14,6 +14,7 @@ import { useAuth } from "../../../core/auth/AuthContext";
 import { MODULE_CONFIG } from "../../../core/config/modules";
 
 import AdminPanel from "../components/AdminPanel";
+import NotificationSettingsPanel from "../components/NotificationSettingsPanel";
 
 // ── Import the notification hook ──
 import { useNotifications } from "../../../core/context/NotificationContext";
@@ -75,6 +76,14 @@ export default function OrgDashboard() {
   useEffect(() => {
     fetchData();
   }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const tab = params.get("tab");
+    if (tab === "users" || tab === "notifications" || tab === "overview") {
+      setActiveSideTab(tab);
+    }
+  }, [location.search]);
 
   const fetchData = async () => {
     try {
@@ -298,6 +307,14 @@ export default function OrgDashboard() {
               onClick={() => setActiveSideTab("users")}
             >
               Users
+            </button>
+          )}
+          {hasPermission?.("admin.users.manage") && (
+            <button
+              className={activeSideTab === "notifications" ? "active" : ""}
+              onClick={() => setActiveSideTab("notifications")}
+            >
+              Notifications
             </button>
           )}
           <div className="sidebar-brand">
@@ -596,6 +613,11 @@ export default function OrgDashboard() {
           {/* USERS */}
           {activeSideTab === "users" && hasPermission?.("admin.users.manage") && (
             <AdminPanel />
+          )}
+
+          {/* NOTIFICATION SETTINGS */}
+          {activeSideTab === "notifications" && hasPermission?.("admin.users.manage") && (
+            <NotificationSettingsPanel />
           )}
 
         </div>

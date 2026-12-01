@@ -1087,19 +1087,23 @@ def notify_candidate(
         if not email:
             raise HTTPException(status_code=400, detail="Candidate does not have an email address.")
         
-        # 1. Send Email
-        sent = send_generic_notification_email(
-            to_email=email,
-            candidate_name=full_name,
-            notification_subject=payload.subject,
-            notification_message=payload.message,
-            company_name=company_name
-        )
-        if not sent:
-            raise HTTPException(status_code=500, detail="Failed to dispatch email.")
+        from backend.core.notification_settings import get_tenant_notification_setting
+        cand_cfg = get_tenant_notification_setting(tenant_id, "candidate_status_update")
 
-        # 2. Save Notification to Database
-        if user_id:
+        # 1. Send Email (if enabled in tenant notification settings)
+        if cand_cfg.get("email_enabled", True):
+            sent = send_generic_notification_email(
+                to_email=email,
+                candidate_name=full_name,
+                notification_subject=payload.subject,
+                notification_message=payload.message,
+                company_name=company_name
+            )
+            if not sent:
+                raise HTTPException(status_code=500, detail="Failed to dispatch email.")
+
+        # 2. Save Notification to Database (if in-app enabled)
+        if user_id and cand_cfg.get("in_app_enabled", True):
             repo = NotificationRepository()
             repo.create_notification(
                 employee_code=None,

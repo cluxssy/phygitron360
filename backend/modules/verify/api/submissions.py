@@ -178,7 +178,8 @@ def release_result(
                 message="Your assessment result has been released. You can now view your score and feedback.",
                 user_id=result['user_id'],
                 n_type="Success",
-                tenant_id=current_user.get('tenant_id', 'public')
+                tenant_id=current_user.get('tenant_id', 'public'),
+                event_key="assessment_result_released"
             )
     except Exception:
         pass  # Non-blocking

@@ -646,3 +646,197 @@ def send_relieving_letter_email(
     except Exception as exc:
         logger.error(f"send_relieving_letter_email failed: {exc}")
         return False
+
+
+# ---------------------------------------------------------------------------
+# Weekly Tuesday Attendance Dashboard & Defaulters
+# ---------------------------------------------------------------------------
+
+def send_weekly_dashboard_email(
+    to_email: str,
+    recipient_name: str,
+    dashboard_data: dict,
+    company_name: str = "Phygitron 360",
+    is_org_wide: bool = False,
+) -> bool:
+    """
+    Weekly Attendance Dashboard (Published Every Tuesday by 2:00 PM IST)
+    Includes the trailing-weeks summary table and the list of attendance defaulters.
+    """
+    rows = dashboard_data.get("rows") or []
+    latest_week = dashboard_data.get("latest_week") or (rows[-1] if rows else {})
+    defaulters = dashboard_data.get("defaulters") or []
+
+    week_label = latest_week.get("week_label", "Current Week")
+    quarter = latest_week.get("quarter", "")
+    period_str = f"{latest_week.get('start_date', '')} to {latest_week.get('end_date', '')}".strip()
+    scope_label = "Organization-Wide" if is_org_wide else "Team / Department"
+
+    subject = f"Weekly Attendance Dashboard ({quarter} {week_label}) — {company_name}"
+    link = os.getenv("APP_BASE_URL", "https://app.phygitron.com/deploy")
+
+    # Build Weekly Dashboard HTML Table
+    table_rows_html = ""
+    for idx, r in enumerate(rows):
+        bg = "#FFFDF5" if idx % 2 == 0 else "#FFFFFF"
+        missing_val = r.get("attendance_missing", 0)
+        missing_style = "color: #DC2626; font-weight: 700;" if missing_val > 0 else "color: #059669; font-weight: 600;"
+        table_rows_html += f"""
+        <tr style="background: {bg};">
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; color: #1E293B; font-weight: 600;">{r.get('quarter', '')}</td>
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; color: #1E293B; font-weight: 600;">{r.get('week_label', '')}</td>
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; color: #334155; text-align: right;">{r.get('total_employees', 0)}</td>
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; color: #334155; text-align: right;">{r.get('leave_applied', 0)}</td>
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; color: #0F766E; font-weight: 600; text-align: right;">{r.get('attendance_logged', 0)}</td>
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; text-align: right; {missing_style}">{missing_val}</td>
+        </tr>
+        """
+
+    dashboard_table_html = f"""
+    <p style="font-size: 12px; font-weight: 700; color: #475569; text-transform: uppercase; letter-spacing: 0.05em; margin: 16px 0 8px 0;">
+        Weekly Dashboard — Published Every Tuesday by 2:00 PM IST ({scope_label})
+    </p>
+    <table style="width: 100%; border-collapse: collapse; margin-bottom: 22px;">
+        <thead>
+            <tr style="background: #0F172A; color: #FFFFFF;">
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: left;">Q of Year</th>
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: left;">Week of Year</th>
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: right;">Total Employees</th>
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: right;">Leave Applied</th>
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: right;">Attendance Logged</th>
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: right;">Attendance Missing</th>
+            </tr>
+        </thead>
+        <tbody>
+            {table_rows_html}
+        </tbody>
+    </table>
+    """
+
+    # Build Defaulters Section
+    if defaulters:
+        def_rows_html = ""
+        for d in defaulters:
+            dates_str = ", ".join(d.get("missing_dates") or []) or "—"
+            team_str = d.get("team") or "—"
+            def_rows_html += f"""
+            <tr>
+                <td style="padding: 8px 10px; border: 1px solid #E2E8F0; font-size: 13px; color: #1E293B; font-weight: 600;">{d.get('name')}</td>
+                <td style="padding: 8px 10px; border: 1px solid #E2E8F0; font-size: 12px; color: #64748B;">{d.get('code')}</td>
+                <td style="padding: 8px 10px; border: 1px solid #E2E8F0; font-size: 12px; color: #475569;">{team_str}</td>
+                <td style="padding: 8px 10px; border: 1px solid #E2E8F0; font-size: 12px; color: #DC2626; font-weight: 700; text-align: center;">{d.get('missing_days', 0)}</td>
+                <td style="padding: 8px 10px; border: 1px solid #E2E8F0; font-size: 12px; color: #475569;">{dates_str}</td>
+            </tr>
+            """
+        defaulters_html = f"""
+        <p style="font-size: 12px; font-weight: 700; color: #B91C1C; text-transform: uppercase; letter-spacing: 0.05em; margin: 18px 0 8px 0;">
+            Defaulters — Missing Attendance ({week_label}: {period_str})
+        </p>
+        <table style="width: 100%; border-collapse: collapse; margin-bottom: 20px;">
+            <thead>
+                <tr style="background: #FEF2F2; color: #991B1B;">
+                    <th style="padding: 8px 10px; border: 1px solid #FECACA; font-size: 12px; text-align: left;">Employee Name</th>
+                    <th style="padding: 8px 10px; border: 1px solid #FECACA; font-size: 12px; text-align: left;">Code</th>
+                    <th style="padding: 8px 10px; border: 1px solid #FECACA; font-size: 12px; text-align: left;">Team</th>
+                    <th style="padding: 8px 10px; border: 1px solid #FECACA; font-size: 12px; text-align: center;">Missing Days</th>
+                    <th style="padding: 8px 10px; border: 1px solid #FECACA; font-size: 12px; text-align: left;">Dates</th>
+                </tr>
+            </thead>
+            <tbody>
+                {def_rows_html}
+            </tbody>
+        </table>
+        """
+    else:
+        defaulters_html = build_info_box_html(
+            f"<strong>Zero Defaulters:</strong> All employees in {scope_label.lower()} logged attendance or had approved leave/holidays for {week_label} ({period_str}).",
+            border_color="#10B981",
+        )
+
+    body_html = f"""
+    <p style="font-size: 15px; color: #334155; margin: 0 0 14px 0;">Hello <strong>{recipient_name}</strong>,</p>
+    <p style="font-size: 15px; color: #334155; margin: 0 0 16px 0;">Here is your weekly Employee Central attendance summary for <strong>{company_name}</strong> ({scope_label}) covering up to <strong>{quarter} {week_label}</strong> ({period_str}).</p>
+    {dashboard_table_html}
+    {defaulters_html}
+    """
+    body_html += build_cta_button_html(link, "Open Employee Central &rarr;")
+
+    html_content = build_white_label_html(
+        "Weekly Attendance Dashboard",
+        f"Weekly Attendance Summary — {quarter} {week_label}",
+        body_html,
+        f"{company_name} HR Operations",
+        link,
+    )
+
+    text_lines = [
+        f"Hello {recipient_name},",
+        "",
+        f"Weekly Attendance Dashboard ({scope_label}) — {company_name}",
+        f"Latest Week: {quarter} {week_label} ({period_str})",
+        "",
+        "Q | Week | Total | Leave | Logged | Missing",
+    ]
+    for r in rows:
+        text_lines.append(
+            f"{r.get('quarter')} | {r.get('week_label')} | {r.get('total_employees')} | "
+            f"{r.get('leave_applied')} | {r.get('attendance_logged')} | {r.get('attendance_missing')}"
+        )
+    text_lines.append("")
+    if defaulters:
+        text_lines.append(f"Defaulters ({len(defaulters)}):")
+        for d in defaulters:
+            text_lines.append(f"- {d.get('name')} ({d.get('code')}): {d.get('missing_days')} day(s) [{', '.join(d.get('missing_dates') or [])}]")
+    else:
+        text_lines.append("No defaulters for the latest week.")
+
+    body_text = "\n".join(text_lines)
+    text_content = build_white_label_text(
+        "Weekly Attendance Dashboard",
+        f"Weekly Attendance Summary — {quarter} {week_label}",
+        body_text,
+        f"{company_name} HR Operations",
+        link,
+    )
+
+    from backend.common.utils.excel_utils import generate_weekly_dashboard_excel
+
+    excel_bytes = generate_weekly_dashboard_excel(
+        dashboard_data=dashboard_data,
+        company_name=company_name,
+        is_org_wide=is_org_wide,
+    )
+
+    host, _, user, _ = _get_smtp_config()
+    if not all([host, user]):
+        _mock_log(to_email, subject, text_content)
+        return True
+
+    try:
+        msg = MIMEMultipart("mixed")
+        msg["From"] = user
+        msg["To"] = to_email
+        msg["Subject"] = subject
+
+        alt = MIMEMultipart("alternative")
+        alt.attach(MIMEText(text_content, "plain"))
+        alt.attach(MIMEText(html_content, "html"))
+        msg.attach(alt)
+
+        part = MIMEBase("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        part.set_payload(excel_bytes)
+        encoders.encode_base64(part)
+        scope_slug = "Org" if is_org_wide else "Team"
+        safe_week = f"{quarter}_{week_label}".replace(" ", "_")
+        part.add_header(
+            "Content-Disposition",
+            f'attachment; filename="Weekly_Attendance_Dashboard_{scope_slug}_{safe_week}.xlsx"',
+        )
+        msg.attach(part)
+
+        if not _send_via_smtp(msg):
+            _mock_log(to_email, subject, text_content)
+        return True
+    except Exception as exc:
+        logger.error(f"send_weekly_dashboard_email failed for {to_email}: {exc}")
+        return False

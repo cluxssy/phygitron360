@@ -413,17 +413,19 @@ class EmployeeService:
          
          if status == 'Exited':
              try:
-                 from backend.core.email_service_extended import send_relieving_letter_email
-                 emp = self.repo.get_employee_by_code(employee_code, self.tenant_id)
-                 if emp and (emp.get('email_id') or emp.get('email')):
-                     recipient = emp.get('email_id') or emp.get('email')
-                     send_relieving_letter_email(
-                         to_email=recipient,
-                         employee_name=emp.get('name', employee_code),
-                         company_name=self.email_service.company_name,
-                         last_working_day=str(exit_date),
-                         designation=emp.get('designation', 'Team Member')
-                     )
+                 from backend.core.notification_settings import is_email_enabled
+                 if is_email_enabled(self.tenant_id, "relieving_letter"):
+                     from backend.core.email_service_extended import send_relieving_letter_email
+                     emp = self.repo.get_employee_by_code(employee_code, self.tenant_id)
+                     if emp and (emp.get('email_id') or emp.get('email')):
+                         recipient = emp.get('email_id') or emp.get('email')
+                         send_relieving_letter_email(
+                             to_email=recipient,
+                             employee_name=emp.get('name', employee_code),
+                             company_name=self.email_service.company_name,
+                             last_working_day=str(exit_date),
+                             designation=emp.get('designation', 'Team Member')
+                         )
              except Exception as ex_mail:
                  import logging
                  logging.getLogger(__name__).warning(f"Failed to send relieving letter email: {ex_mail}")

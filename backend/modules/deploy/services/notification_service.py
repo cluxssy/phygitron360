@@ -31,7 +31,23 @@ class NotificationService:
         self.repo.mark_notifications_by_query(title, message_part, self.tenant_id)
 
 # Global helper for easy import
-def add_notification(title: str, message: str, employee_code: Optional[str] = None, n_type: str = 'Info', tenant_id: str = 'public', user_id: Optional[int] = None):
+def add_notification(
+    title: str,
+    message: str,
+    employee_code: Optional[str] = None,
+    n_type: str = 'Info',
+    tenant_id: str = 'public',
+    user_id: Optional[int] = None,
+    event_key: Optional[str] = None,
+):
+    if event_key:
+        try:
+            from backend.core.notification_settings import is_in_app_enabled
+            if not is_in_app_enabled(tenant_id, event_key):
+                return
+        except Exception:
+            pass
+
     service = NotificationService(tenant_id=tenant_id)
     if employee_code or user_id:
         # Direct repo call so we can pass both employee_code and user_id

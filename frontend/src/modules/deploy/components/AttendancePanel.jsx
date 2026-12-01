@@ -53,7 +53,7 @@ export default function AttendancePanel({ mode }) {
   const [showClockOutModal, setShowClockOutModal] = useState(false);
   const [employees, setEmployees] = useState([]);
   const [editingRecord, setEditingRecord] = useState(null);
-  const [editForm, setEditForm] = useState({ employee_code: '', date: new Date().toISOString().split('T')[0], clock_in: '', clock_out: '', work_log: '' });
+  const [editForm, setEditForm] = useState({ employee_code: '', date: new Date().toISOString().split('T')[0], clock_in: '', clock_out: '', work_log: '', cancel_overlapping_leave: true });
 
   // Download Report States
   const [showDownloadModal, setShowDownloadModal] = useState(false);
@@ -320,21 +320,61 @@ export default function AttendancePanel({ mode }) {
     }
   };
 
+  const openManagementEdit = (record = null, prefillEmployee = null) => {
+    const todayStr = new Date().toLocaleDateString('en-CA');
+    if (record && !record.isNew) {
+      setEditingRecord({
+        isNew: false,
+        employee_code: record.employee_code,
+        employee_name: record.employee_name || prefillEmployee?.name || prefillEmployee?.full_name || record.employee_code
+      });
+      setEditForm({
+        employee_code: record.employee_code,
+        date: record.date || todayStr,
+        clock_in: record.clock_in && record.clock_in !== 'None' ? record.clock_in.substring(0, 5) : '',
+        clock_out: record.clock_out && record.clock_out !== 'None' ? record.clock_out.substring(0, 5) : '',
+        work_log: record.work_log || '',
+        cancel_overlapping_leave: true
+      });
+    } else {
+      setEditingRecord({ isNew: true });
+      setEditForm({
+        employee_code: prefillEmployee?.employee_code || '',
+        date: todayStr,
+        clock_in: '',
+        clock_out: '',
+        work_log: '',
+        cancel_overlapping_leave: true
+      });
+    }
+  };
+
   const saveAttendanceEdit = async () => {
     try {
+        const formatTime = (t) => t ? (t.length === 5 ? `${t}:00` : t) : null;
+        const payload = {
+            ...editForm,
+            clock_in: formatTime(editForm.clock_in),
+            clock_out: formatTime(editForm.clock_out),
+            cancel_overlapping_leave: editForm.cancel_overlapping_leave !== false
+        };
         const res = await fetch('/api/attendance/admin/edit', {
             method: 'POST',
             credentials: 'include',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(editForm)
+            body: JSON.stringify(payload)
         });
-        if (!res.ok) throw new Error();
-        toast.success("Changes Saved");
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Couldn't Save Changes");
+        toast.success(data.message || "Changes Saved");
         setEditingRecord(null);
-        setEditForm({ employee_code: '', date: new Date().toISOString().split('T')[0], clock_in: '', clock_out: '', work_log: '' });
+        setEditForm({ employee_code: '', date: new Date().toISOString().split('T')[0], clock_in: '', clock_out: '', work_log: '', cancel_overlapping_leave: true });
         loadData();
-    } catch {
-        toast.error("Couldn't Save Changes");
+        if (selectedEmployee) {
+            searchEmployeeRecords(selectedEmployee.employee_code);
+        }
+    } catch (e) {
+        toast.error(e.message || "Couldn't Save Changes");
     }
   };
 
@@ -937,18 +977,35 @@ export default function AttendancePanel({ mode }) {
           </div>
 
           {adminTab === 'today' && (
-            <div className="bg-white border border-[#ebe4ff] rounded-[2rem] shadow-[0_10px_40px_rgba(180,140,255,0.08)] border-white/5 overflow-x-auto animate-fade-in-up">
+            <div className="bg-white border border-[#ebe4ff] rounded-[2rem] shadow-[0_10px_40px_rgba(180,140,255,0.08)] border-white/5 overflow-hidden animate-fade-in-up">
+              {canAppCorrection && (
+                <div className="px-6 py-4 border-b border-[#ece2ff] bg-[#faf7ff] flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <p className="text-[10px] font-black uppercase tracking-[0.2em] text-black">Today&apos;s Attendance Log</p>
+                    <p className="text-[10px] text-[#8b8ba3] font-medium mt-0.5">Edit any employee&apos;s attendance or override an overlapping leave for any date</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openManagementEdit()}
+                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#c084fc] to-[#8b5cf6] text-white text-[10px] font-black uppercase tracking-widest inline-flex items-center gap-1.5 shadow-sm hover:opacity-90 transition-all cursor-pointer"
+                  >
+                    <Plus size={13} />
+                    <span>Log / Edit Attendance</span>
+                  </button>
+                </div>
+              )}
+              <div className="overflow-x-auto">
               <table className="w-full text-left min-w-[720px]">
                 <thead className="bg-white/5 border-b border-white/10">
                   <tr>
-                    {['Employee', 'Clock In', 'Clock Out', 'Status', 'Work Summary'].map(h => (
+                    {['Employee', 'Clock In', 'Clock Out', 'Status', 'Work Summary', ...(canAppCorrection ? ['Action'] : [])].map(h => (
                       <th key={h} className="px-6 py-4 text-[9px] font-black uppercase tracking-widest text-[#8b8ba3]">{h}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/5">
                   {dailyLog.length === 0 ? (
-                    <tr><td colSpan={4} className="px-6 py-16 text-center text-[10px] text-[#b6b6c7] uppercase font-black tracking-widest italic animate-pulse">Scanning matrix for records...</td></tr>
+                    <tr><td colSpan={canAppCorrection ? 6 : 5} className="px-6 py-16 text-center text-[10px] text-[#b6b6c7] uppercase font-black tracking-widest italic animate-pulse">Scanning matrix for records...</td></tr>
                   ) : dailyLog.map((r, i) => (
                     <tr key={i} className="hover:bg-white/[0.02]">
                       <td className="px-6 py-4">
@@ -963,10 +1020,23 @@ export default function AttendancePanel({ mode }) {
                         }`}>{r.status}</span>
                       </td>
                       <td className="px-6 py-4 text-[10px] text-[#6b7280] italic truncate max-w-[200px]">{r.work_log || 'No notes found'}</td>
+                      {canAppCorrection && (
+                        <td className="px-6 py-4">
+                          <button
+                            type="button"
+                            onClick={() => openManagementEdit({ ...r, date: r.date || new Date().toLocaleDateString('en-CA') })}
+                            className="px-3 py-1.5 rounded-xl bg-[#f5efff] text-[#7c3aed] hover:bg-[#8b5cf6] hover:text-white text-[10px] font-black uppercase tracking-wider inline-flex items-center gap-1 transition-all cursor-pointer"
+                          >
+                            <Edit size={12} />
+                            <span>Edit</span>
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
 
@@ -1539,7 +1609,8 @@ export default function AttendancePanel({ mode }) {
 
                     {/* Filter pills depending on active tab */}
                     {employeeDetailTab === 'attendance' && (
-                      <div className="flex items-center gap-1.5 pb-2 flex-wrap">
+                      <div className="flex items-center justify-between gap-2 pb-2 flex-wrap">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                         {[
                           { id: 'all', label: 'All Status' },
                           { id: 'Present', label: 'Present' },
@@ -1560,6 +1631,17 @@ export default function AttendancePanel({ mode }) {
                             {f.label}
                           </button>
                         ))}
+                        </div>
+                        {canAppCorrection && (
+                          <button
+                            type="button"
+                            onClick={() => openManagementEdit(null, selectedEmployee)}
+                            className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#c084fc] to-[#8b5cf6] text-white text-[10px] font-black uppercase tracking-widest inline-flex items-center gap-1.5 shadow-xs hover:opacity-90 transition-all cursor-pointer"
+                          >
+                            <Plus size={12} />
+                            <span>Log / Edit Date</span>
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -1602,6 +1684,16 @@ export default function AttendancePanel({ mode }) {
                           <p className="text-xs text-gray-500 mt-1 max-w-sm mx-auto">
                             No clock-in/clock-out records have been logged for {selectedEmployee.name || selectedEmployee.full_name} during the selected period.
                           </p>
+                          {canAppCorrection && (
+                            <button
+                              type="button"
+                              onClick={() => openManagementEdit(null, selectedEmployee)}
+                              className="mt-4 px-4 py-2 rounded-xl bg-gradient-to-r from-[#c084fc] to-[#8b5cf6] text-white text-[10px] font-black uppercase tracking-widest inline-flex items-center gap-1.5 shadow-xs hover:opacity-90 cursor-pointer"
+                            >
+                              <Plus size={12} />
+                              <span>Log / Edit Attendance</span>
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <div className="overflow-x-auto">
@@ -1690,14 +1782,33 @@ export default function AttendancePanel({ mode }) {
                                         )}
                                       </td>
                                       <td className="px-6 py-3.5 text-right whitespace-nowrap">
-                                        <button
-                                          type="button"
-                                          onClick={(e) => { e.stopPropagation(); setSelectedLog(h); }}
-                                          className="text-xs text-purple-600 hover:text-purple-800 font-bold group-hover:underline inline-flex items-center gap-1"
-                                        >
-                                          <span>Details</span>
-                                          <ChevronRight size={13} />
-                                        </button>
+                                        <div className="inline-flex items-center gap-2">
+                                          {canAppCorrection && (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                openManagementEdit({
+                                                  ...h,
+                                                  employee_code: selectedEmployee.employee_code,
+                                                  employee_name: selectedEmployee.name || selectedEmployee.full_name
+                                                }, selectedEmployee);
+                                              }}
+                                              className="px-2.5 py-1 rounded-lg text-[10px] font-bold text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 inline-flex items-center gap-1 cursor-pointer"
+                                            >
+                                              <Edit size={11} />
+                                              <span>Edit</span>
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            onClick={(e) => { e.stopPropagation(); setSelectedLog(h); }}
+                                            className="text-xs text-purple-600 hover:text-purple-800 font-bold group-hover:underline inline-flex items-center gap-1"
+                                          >
+                                            <span>Details</span>
+                                            <ChevronRight size={13} />
+                                          </button>
+                                        </div>
                                       </td>
                                     </tr>
                                   );
@@ -2342,6 +2453,30 @@ export default function AttendancePanel({ mode }) {
                             placeholder="Detail the activities conducted during this shift..."
                         />
                       </div>
+
+                      {editForm.clock_in && editForm.clock_out && editForm.clock_out < editForm.clock_in && (
+                        <div className="flex items-center gap-2 px-3.5 py-2.5 bg-[#f5efff] border border-[#e2d5fc] rounded-xl text-[#7c3aed]">
+                          <Moon size={14} className="text-[#8b5cf6] shrink-0" />
+                          <span className="text-[10px] font-bold">Overnight / Evening Shift (Clock-out next day)</span>
+                        </div>
+                      )}
+
+                      <label className="flex items-start gap-3 p-3.5 rounded-xl bg-[#faf7ff] border border-[#ebe4ff] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={editForm.cancel_overlapping_leave !== false}
+                          onChange={e => setEditForm({ ...editForm, cancel_overlapping_leave: e.target.checked })}
+                          className="mt-0.5 rounded border-[#c084fc] text-[#8b5cf6] focus:ring-[#8b5cf6]"
+                        />
+                        <div>
+                          <p className="text-[10px] font-black uppercase tracking-wider text-black">
+                            Override &amp; Cancel Overlapping Leave
+                          </p>
+                          <p className="text-[11px] text-[#6b7280] mt-0.5 leading-snug">
+                            If this employee has an Approved or Pending leave on this date, automatically cancel/trim it and restore their leave quota.
+                          </p>
+                        </div>
+                      </label>
 
                       <button 
                         onClick={saveAttendanceEdit}

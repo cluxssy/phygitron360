@@ -27,6 +27,7 @@ class EditAttendanceRequest(BaseModel):
     clock_out: Optional[str] = None
     clock_out_date: Optional[str] = None
     work_log: Optional[str] = None
+    cancel_overlapping_leave: bool = True
 
 class LeaveActionRequest(BaseModel):
     action: str
@@ -117,5 +118,6 @@ class CorrectionWindowDay(BaseModel):
     is_half_day: Optional[bool] = False
     is_leave: Optional[bool] = False
     leave_type: Optional[str] = None
+    leave_info: Optional[dict] = None
 
 

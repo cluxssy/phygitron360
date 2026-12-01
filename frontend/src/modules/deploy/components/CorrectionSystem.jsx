@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { toast } from 'react-hot-toast';
-import { Edit2, CheckCircle, XCircle, Clock, Calendar, Search, AlertCircle, RefreshCcw, ChevronRight, Moon, Sparkles } from 'lucide-react';
+import { Edit2, CheckCircle, XCircle, Clock, Calendar, CalendarOff, Search, AlertCircle, RefreshCcw, ChevronRight, Moon, Sparkles } from 'lucide-react';
 import useEscapeClose from '../../../core/hooks/useEscapeClose';
 
 export default function CorrectionSystem({ isManager }) {
@@ -14,6 +14,7 @@ export default function CorrectionSystem({ isManager }) {
     const [drawerOpen, setDrawerOpen] = useState(false);
     const [selectedDay, setSelectedDay] = useState(null);
     const [form, setForm] = useState({ clock_in: '', clock_out: '', reason: '' });
+    const [cancellingLeave, setCancellingLeave] = useState(false);
     const [rejectionReason, setRejectionReason] = useState('');
     const [selectedRequest, setSelectedRequest] = useState(null);
 
@@ -46,14 +47,11 @@ export default function CorrectionSystem({ isManager }) {
     useEffect(() => { loadData(); }, [isManager]);
 
     const openDrawer = (day) => {
-        if (day.track === 'future' || day.track === 'before_join') return;
+        if (day.track === 'before_join') return;
+        if (day.track === 'future' && !day.leave_info) return;
         const isRestrictedHoliday = day.holiday_type === 'restricted_holiday' || day.holiday_type === 'optional_holiday';
         if ((day.is_holiday || day.status === 'Holiday') && !isRestrictedHoliday) {
             toast(`${day.holiday_name ? `"${day.holiday_name}" is a` : 'This is a'} declared Company Holiday. Attendance logging is not required.`);
-            return;
-        }
-        if (day.is_leave || day.status === 'Leave') {
-            toast(`This date is recorded as an approved ${day.leave_type || 'Leave'}.`);
             return;
         }
         if (day.pending_correction) {
@@ -69,9 +67,33 @@ export default function CorrectionSystem({ isManager }) {
         setDrawerOpen(true);
     };
 
+    const cancelLeaveFromDrawer = async () => {
+        const leaveInfo = selectedDay?.leave_info;
+        if (!leaveInfo?.id) return;
+        setCancellingLeave(true);
+        try {
+            const res = await fetch(`/api/attendance/leave/${leaveInfo.id}/cancel`, {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ reason: form.reason?.trim() || 'Cancelled from attendance self-edit' })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || "Failed to cancel leave");
+            toast.success(data.message || "Leave cancelled successfully");
+            setDrawerOpen(false);
+            loadData();
+        } catch (e) {
+            toast.error(e.message || "Failed to cancel leave");
+        } finally {
+            setCancellingLeave(false);
+        }
+    };
+
     const submitCorrection = async (e) => {
         e.preventDefault();
-        const endpoint = selectedDay.track === 'self_service' 
+        const hasApprovedLeave = selectedDay?.leave_info?.status === 'Approved';
+        const endpoint = (selectedDay.track === 'self_service' && !hasApprovedLeave)
             ? '/api/attendance/correction/self-service'
             : '/api/attendance/correction/request';
             
@@ -135,13 +157,16 @@ export default function CorrectionSystem({ isManager }) {
         // Reverse so the current week is at the top
         const reversedWeeks = [...weeks].reverse();
 
-        const getStatusColor = (status, track, pending, isToday, isHoliday, isLeave) => {
+        const getStatusColor = (status, track, pending, isToday, isHoliday, isLeave, isPendingLeave) => {
             if (pending) return 'bg-amber-50 border-amber-300 text-amber-800 shadow-sm';
             if (isHoliday || status === 'Holiday' || (status && status.startsWith('Holiday'))) {
                 return 'bg-purple-50 border-purple-300 text-purple-800 shadow-sm';
             }
             if (isLeave || status === 'Leave' || (status && status.startsWith('Leave'))) {
                 return 'bg-blue-50 border-blue-300 text-blue-800 shadow-sm';
+            }
+            if (isPendingLeave) {
+                return 'bg-sky-50 border-sky-300 text-sky-800 shadow-sm';
             }
             if (status === 'Present') return 'bg-emerald-50 border-emerald-300 text-emerald-800 shadow-sm';
             if (status === 'Absent' || status === 'Missing Clock-Out') return 'bg-red-50 border-red-300 text-red-800 shadow-sm';
@@ -163,7 +188,9 @@ export default function CorrectionSystem({ isManager }) {
                         const isMandatoryHoliday = (d.is_holiday || d.status === 'Holiday') && !isRestrictedHoliday;
                         const isHoliday = d.is_holiday || d.status === 'Holiday';
                         const isLeave = d.is_leave || d.status === 'Leave';
-                        const isClickable = d.track !== 'future' && d.track !== 'before_join' && !d.pending_correction && !isMandatoryHoliday && !isLeave;
+                        const isPendingLeave = d.leave_info?.status === 'Pending';
+                        const hasAnyLeave = isLeave || isPendingLeave;
+                        const isClickable = !d.pending_correction && !isMandatoryHoliday && ((d.track !== 'future' && d.track !== 'before_join') || hasAnyLeave);
                         return (
                         <div 
                             key={d.date} 
@@ -172,13 +199,9 @@ export default function CorrectionSystem({ isManager }) {
                                     toast(`${d.holiday_name ? `"${d.holiday_name}" is a` : 'This is a'} declared Company Holiday. Attendance logging is not required.`);
                                     return;
                                 }
-                                if (isLeave) {
-                                    toast(`This date is recorded as an approved ${d.leave_type || 'Leave'}.`);
-                                    return;
-                                }
-                                if (d.track !== 'future' && d.track !== 'before_join') openDrawer(d);
+                                if (isClickable || d.pending_correction) openDrawer(d);
                             }}
-                            className={`p-3 rounded-2xl border transition-all relative group ${getStatusColor(d.status, d.track, !!d.pending_correction, isToday, isHoliday, isLeave)} ${isClickable ? 'cursor-pointer hover:shadow-md hover:scale-105' : 'cursor-not-allowed'} ${isToday ? 'ring-2 ring-[#8b5cf6] shadow-md' : ''}`}
+                            className={`p-3 rounded-2xl border transition-all relative group ${getStatusColor(d.status, d.track, !!d.pending_correction, isToday, isHoliday, isLeave, isPendingLeave)} ${isClickable ? 'cursor-pointer hover:shadow-md hover:scale-105' : 'cursor-not-allowed'} ${isToday ? 'ring-2 ring-[#8b5cf6] shadow-md' : ''}`}
                         >
                             {isHoliday && (
                                 <div className={`absolute -top-2 -right-2 text-white text-[8px] font-black uppercase px-2 py-0.5 rounded-full shadow-md z-10 ${
@@ -188,16 +211,21 @@ export default function CorrectionSystem({ isManager }) {
                                 </div>
                             )}
                             {isLeave && !isHoliday && (
-                                <div className="absolute -top-2 -right-2 bg-blue-600 text-white text-[8px] font-black uppercase px-2 py-0.5 rounded-full shadow-md z-10">
+                                <div className="absolute -top-2 -right-2 bg-blue-600 text-white text-[8px] font-black uppercase px-2 py-0.5 rounded-full shadow-md z-10" title="Click to log work & request leave override">
                                     Leave
                                 </div>
                             )}
-                            {d.track === 'self_service' && !d.pending_correction && !isMandatoryHoliday && !isLeave && (
+                            {isPendingLeave && !isLeave && !isHoliday && (
+                                <div className="absolute -top-2 -right-2 bg-sky-600 text-white text-[8px] font-black uppercase px-2 py-0.5 rounded-full shadow-md z-10" title="Pending Leave — Click to cancel or log attendance">
+                                    Pending Leave
+                                </div>
+                            )}
+                            {d.track === 'self_service' && !d.pending_correction && !isMandatoryHoliday && !hasAnyLeave && (
                                 <div className="absolute -top-2 -right-2 bg-[#8b5cf6] text-white p-1 rounded-full opacity-0 group-hover:opacity-100 transition-opacity shadow-sm">
                                     <Edit2 size={10} />
                                 </div>
                             )}
-                            {d.track === 'requested' && !d.pending_correction && !isMandatoryHoliday && !isLeave && (
+                            {d.track === 'requested' && !d.pending_correction && !isMandatoryHoliday && !hasAnyLeave && (
                                 <div className="absolute -top-2 -right-2 bg-gray-600 text-white p-1 rounded-full opacity-0 group-hover:opacity-100 transition-opacity shadow-sm">
                                     <AlertCircle size={10} />
                                 </div>
@@ -363,7 +391,14 @@ export default function CorrectionSystem({ isManager }) {
                                         <span className="ml-1 text-[8px] font-black text-purple-600 font-sans">(+1d)</span>
                                     )}
                                 </td>
-                                <td className="px-6 py-4 text-[10px] text-[#6b7280] max-w-[200px] truncate">{req.reason}</td>
+                                <td className="px-6 py-4 text-[10px] text-[#6b7280] max-w-[240px]">
+                                    <p className="truncate">{req.reason}</p>
+                                    {req.overlapping_leave && (
+                                        <span className="inline-block mt-1 px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 text-[9px] font-bold">
+                                            Overrides {req.overlapping_leave.status} {req.overlapping_leave.leave_type}
+                                        </span>
+                                    )}
+                                </td>
                                 <td className="px-6 py-4">
                                     <div className="flex gap-2">
                                         <button onClick={() => actionRequest(req.id, 'Approved')} className="p-2 rounded-xl bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500 hover:text-white transition-all"><CheckCircle size={14}/></button>
@@ -404,14 +439,68 @@ export default function CorrectionSystem({ isManager }) {
                     </div>
                     
                     <div className="p-6 overflow-y-auto flex-1">
-                        {selectedDay && (
-                            <div className={`p-4 rounded-xl mb-6 border flex items-start gap-3 ${selectedDay.track === 'self_service' ? 'bg-purple-50 border-purple-200 text-purple-800' : 'bg-gray-50 border-gray-200 text-gray-800'}`}>
-                                {selectedDay.track === 'self_service' ? <RefreshCcw size={16} className="mt-0.5" /> : <AlertCircle size={16} className="mt-0.5" />}
+                        {selectedDay?.leave_info && (
+                            <div className={`p-4 rounded-xl mb-5 border ${
+                                selectedDay.leave_info.status === 'Approved'
+                                    ? 'bg-blue-50 border-blue-200 text-blue-900'
+                                    : 'bg-sky-50 border-sky-200 text-sky-900'
+                            }`}>
+                                <div className="flex items-start justify-between gap-3">
+                                    <div className="flex items-start gap-2.5">
+                                        <CalendarOff size={16} className="mt-0.5 shrink-0" />
+                                        <div>
+                                            <p className="text-[10px] font-black uppercase tracking-widest mb-1">
+                                                {selectedDay.leave_info.status} {selectedDay.leave_info.leave_type}
+                                            </p>
+                                            <p className="text-xs opacity-85 leading-relaxed">
+                                                Range: <span className="font-mono font-bold">{selectedDay.leave_info.start_date}</span> → <span className="font-mono font-bold">{selectedDay.leave_info.end_date}</span>
+                                                {selectedDay.leave_info.duration_days != null && ` (${selectedDay.leave_info.duration_days} day(s))`}
+                                            </p>
+                                        </div>
+                                    </div>
+                                </div>
+                                {selectedDay.leave_info.status === 'Pending' ? (
+                                    <div className="mt-3 pt-3 border-t border-sky-200/80 space-y-2.5">
+                                        <p className="text-[11px] opacity-80">
+                                            You can withdraw this pending leave now, or log your worked hours below to cancel/adjust this day automatically.
+                                        </p>
+                                        <button
+                                            type="button"
+                                            disabled={cancellingLeave}
+                                            onClick={cancelLeaveFromDrawer}
+                                            className="w-full py-2.5 px-4 rounded-xl bg-red-500 hover:bg-red-600 text-white text-[10px] font-black uppercase tracking-widest transition-all disabled:opacity-50"
+                                        >
+                                            {cancellingLeave ? 'Cancelling Leave...' : 'Cancel Pending Leave Request'}
+                                        </button>
+                                    </div>
+                                ) : (
+                                    <p className="mt-2.5 pt-2.5 border-t border-blue-200/80 text-[11px] opacity-85 leading-relaxed">
+                                        This leave is already approved. If you worked on this day, enter your times below to request a manager override — approving it will cancel/trim this leave and restore your quota.
+                                    </p>
+                                )}
+                            </div>
+                        )}
+
+                        {selectedDay && selectedDay.track !== 'future' && (
+                            <div className={`p-4 rounded-xl mb-6 border flex items-start gap-3 ${
+                                (selectedDay.track === 'self_service' && selectedDay?.leave_info?.status !== 'Approved')
+                                    ? 'bg-purple-50 border-purple-200 text-purple-800'
+                                    : 'bg-gray-50 border-gray-200 text-gray-800'
+                            }`}>
+                                {(selectedDay.track === 'self_service' && selectedDay?.leave_info?.status !== 'Approved')
+                                    ? <RefreshCcw size={16} className="mt-0.5" />
+                                    : <AlertCircle size={16} className="mt-0.5" />}
                                 <div>
-                                    <p className="text-[10px] font-black uppercase tracking-widest mb-1">{selectedDay.track === 'self_service' ? 'Self-Service Window Active' : 'Manager Approval Required'}</p>
+                                    <p className="text-[10px] font-black uppercase tracking-widest mb-1">
+                                        {(selectedDay.track === 'self_service' && selectedDay?.leave_info?.status !== 'Approved')
+                                            ? 'Self-Service Window Active'
+                                            : 'Manager Approval Required'}
+                                    </p>
                                     <p className="text-xs opacity-80">
-                                        {selectedDay.track === 'self_service' 
+                                        {(selectedDay.track === 'self_service' && selectedDay?.leave_info?.status !== 'Approved')
                                             ? "You are within the self-service period (Current & Previous Week). Your attendance will be logged immediately without manager approval." 
+                                            : selectedDay?.leave_info?.status === 'Approved'
+                                            ? "Overriding an approved leave requires manager approval so your leave quota can be restored."
                                             : "This date is outside the self-service window. Your correction will be routed to your manager for approval."}
                                     </p>
                                 </div>
@@ -430,6 +519,7 @@ export default function CorrectionSystem({ isManager }) {
                             </div>
                         )}
 
+                        {selectedDay?.track !== 'future' && (
                         <form onSubmit={submitCorrection} className="space-y-5">
                             <div className="grid grid-cols-2 gap-4">
                                 <div>
@@ -485,9 +575,14 @@ export default function CorrectionSystem({ isManager }) {
                             </div>
 
                             <button type="submit" className="w-full py-4 mt-4 rounded-2xl bg-gradient-to-r from-[#c084fc] to-[#8b5cf6] text-white text-[10px] font-black uppercase tracking-widest shadow-lg shadow-purple-500/20 hover:opacity-90">
-                                {selectedDay?.date === windowData?.today ? 'Save Today\'s Attendance' : (selectedDay?.track === 'self_service' ? 'Save Attendance Log' : 'Submit Approval Request')}
+                                {selectedDay?.leave_info?.status === 'Approved'
+                                    ? 'Submit Leave Override & Attendance'
+                                    : selectedDay?.date === windowData?.today
+                                    ? 'Save Today\'s Attendance'
+                                    : (selectedDay?.track === 'self_service' ? 'Save Attendance Log' : 'Submit Approval Request')}
                             </button>
                         </form>
+                        )}
                     </div>
                 </div>
             </div>
