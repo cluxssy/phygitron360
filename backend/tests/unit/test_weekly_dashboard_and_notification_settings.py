@@ -140,28 +140,50 @@ def test_send_weekly_dashboard_email_mock():
         )
     assert ok is True
     assert len(SENT_MOCK_EMAILS) == 1
-    assert "Weekly Attendance Dashboard" in SENT_MOCK_EMAILS[0]["subject"]
+    assert "Weekly Missing Hours Report | Week Ending 29 November 2026" in SENT_MOCK_EMAILS[0]["subject"]
+    assert "Total Defaulters: 1" in SENT_MOCK_EMAILS[0]["body"]
     assert "Charlie" in SENT_MOCK_EMAILS[0]["body"]
 
 
 def test_send_weekly_dashboard_for_tenant_deduplicates_and_respects_settings():
     mock_service = MagicMock()
-    mock_service.get_weekly_dashboard_summary.return_value = {
-        "rows": [{"quarter": "Q4", "week_label": "Wk 48", "total_employees": 10, "leave_applied": 1, "attendance_logged": 8, "attendance_missing": 1}],
-        "latest_week": {"quarter": "Q4", "week_label": "Wk 48", "total_employees": 10, "leave_applied": 1, "attendance_logged": 8, "attendance_missing": 1},
-        "defaulters": [{"name": "Charlie", "code": "EMP03", "team": "Ops", "missing_days": 1, "missing_dates": ["2026-11-25"]}],
-    }
+
+    def fake_summary(reference_date=None, manager_code=None):
+        if manager_code == "MGR03":
+            # Manager 3's team has ZERO defaulters -> should NOT receive email or in-app
+            return {
+                "rows": [{"quarter": "Q4", "week_label": "Wk 48", "total_employees": 5, "leave_applied": 0, "attendance_logged": 5, "attendance_missing": 0}],
+                "latest_week": {"quarter": "Q4", "week_label": "Wk 48", "total_employees": 5, "leave_applied": 0, "attendance_logged": 5, "attendance_missing": 0},
+                "defaulters": [],
+            }
+        return {
+            "rows": [{"quarter": "Q4", "week_label": "Wk 48", "total_employees": 10, "leave_applied": 1, "attendance_logged": 8, "attendance_missing": 1}],
+            "latest_week": {"quarter": "Q4", "week_label": "Wk 48", "total_employees": 10, "leave_applied": 1, "attendance_logged": 8, "attendance_missing": 1},
+            "defaulters": [{"name": "Charlie", "code": "EMP03", "team": "Ops", "missing_days": 1, "missing_dates": ["2026-11-25"]}],
+        }
+
+    mock_service.get_weekly_dashboard_summary.side_effect = fake_summary
 
     mock_repo = MagicMock()
     mock_repo.get_tenant_org_admins.return_value = [{"email": "admin@acme.com", "name": "Admin"}]
-    mock_repo.get_all_managers.return_value = ["MGR01", "MGR02"]
-    mock_repo.get_employee_email.side_effect = lambda code, tid: "admin@acme.com" if code == "MGR01" else "mgr2@acme.com"
-    mock_repo.get_employee_name.side_effect = lambda code, tid: "Admin Mgr" if code == "MGR01" else "Manager Two"
+    mock_repo.get_all_managers.return_value = ["MGR01", "MGR02", "MGR03"]
+    mock_repo.get_employee_email.side_effect = lambda code, tid: {
+        "MGR01": "admin@acme.com",
+        "MGR02": "mgr2@acme.com",
+        "MGR03": "mgr3@acme.com",
+        "EMP03": "charlie@acme.com",
+    }.get(code)
+    mock_repo.get_employee_name.side_effect = lambda code, tid: {
+        "MGR01": "Admin Mgr",
+        "MGR02": "Manager Two",
+        "MGR03": "Manager Three",
+        "EMP03": "Charlie",
+    }.get(code)
 
     cfg = {
         "email_enabled": True,
         "in_app_enabled": True,
-        "recipient_roles": ["org_admin", "manager"],
+        "recipient_roles": ["org_admin", "manager", "employee"],
         "custom_emails": ["hr@acme.com"],
     }
 
@@ -172,12 +194,12 @@ def test_send_weekly_dashboard_for_tenant_deduplicates_and_respects_settings():
          patch("backend.core.scheduler_jobs.add_notification") as mock_notif:
         res = send_weekly_dashboard_for_tenant("tenant_acme", company_name="Acme Corp")
 
-    # 1 org admin + 1 custom email + 1 manager (MGR01 skipped as duplicate email) = 3 emails
-    assert res["emails_sent"] == 3
-    assert mock_send.call_count == 3
-    # 1 admin in-app + 2 manager in-app = 3 in-app
-    assert res["in_app_sent"] == 3
-    assert mock_notif.call_count == 3
+    # Emails: 1 org admin + 1 custom (hr@acme.com) + 1 manager (MGR01 dup skipped, MGR03 has 0 defaulters skipped) + 1 defaulter (charlie@acme.com) = 4
+    assert res["emails_sent"] == 4
+    assert mock_send.call_count == 4
+    # In-app: 1 admin + 2 managers with defaulters (MGR01, MGR02) + 1 defaulter (EMP03) = 4
+    assert res["in_app_sent"] == 4
+    assert mock_notif.call_count == 4
 
 
 def test_generate_weekly_dashboard_excel_has_sheets_and_charts():

@@ -18,15 +18,15 @@ logger = logging.getLogger(__name__)
 NOTIFICATION_EVENTS: List[Dict[str, Any]] = [
     {
         "event_key": "weekly_attendance_dashboard",
-        "label": "Weekly Attendance Dashboard & Defaulters",
+        "label": "Weekly Missing Hours Report & Defaulters",
         "category": "Employee Central — Attendance",
-        "description": "Weekly summary table (Q of Year, Week, Total Employees, Leave Applied, Attendance Logged, Attendance Missing) plus list of defaulters sent every Tuesday at 2:00 PM IST.",
+        "description": "Crisp weekly missing working-hours report + detailed Excel dashboard sent every Monday to defaulters, org admins, and managers with defaulting team members.",
         "supports_email": True,
         "supports_in_app": True,
         "default_email_enabled": True,
         "default_in_app_enabled": True,
-        "allowed_recipient_roles": ["org_admin", "manager"],
-        "default_recipient_roles": ["org_admin", "manager"],
+        "allowed_recipient_roles": ["org_admin", "manager", "employee"],
+        "default_recipient_roles": ["org_admin", "manager", "employee"],
     },
     {
         "event_key": "bimonthly_attendance_report",
