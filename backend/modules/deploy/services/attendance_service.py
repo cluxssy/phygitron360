@@ -1737,10 +1737,27 @@ class AttendanceService:
                 latest_defaulters = week_defaulters
                 latest_week_meta = row_entry
 
+        pending_ops = {
+            "edit_requests": {"count": 0, "items": []},
+            "leave_requests": {"count": 0, "items": []},
+            "attendance_corrections": {"count": 0, "items": []},
+        }
+        repo = getattr(self, "repo", None)
+        if repo and hasattr(repo, "get_weekly_pending_operations"):
+            try:
+                emp_codes = None
+                if manager_code:
+                    mgr_emps = repo.get_employees_for_reporting(manager_code, self.tenant_id) or []
+                    emp_codes = [e["employee_code"] for e in mgr_emps if e.get("employee_code")]
+                pending_ops = repo.get_weekly_pending_operations(self.tenant_id, employee_codes=emp_codes)
+            except Exception:
+                pass
+
         return {
             "rows": rows,
             "latest_week": latest_week_meta,
             "defaulters": latest_defaulters,
+            "pending_ops": pending_ops,
         }
 
     def get_company_name(self) -> str:

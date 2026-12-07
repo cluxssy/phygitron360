@@ -129,6 +129,20 @@ def test_send_weekly_dashboard_email_mock():
         "defaulters": [
             {"name": "Charlie", "code": "EMP03", "team": "Ops", "missing_days": 2, "missing_dates": ["2026-11-24"]}
         ],
+        "pending_ops": {
+            "edit_requests": {
+                "count": 1,
+                "items": [{"employee_name": "Alice", "employee_code": "EMP01", "team": "Eng", "fields": "Phone", "actionee": "Org Admin / HR", "submitted_at": "2026-11-28"}],
+            },
+            "leave_requests": {
+                "count": 1,
+                "items": [{"employee_name": "Bob", "employee_code": "EMP02", "team": "Eng", "leave_type": "Casual Leave", "start_date": "2026-12-01", "end_date": "2026-12-02", "duration_days": 2, "actionee": "Manager One"}],
+            },
+            "attendance_corrections": {
+                "count": 1,
+                "items": [{"employee_name": "Charlie", "employee_code": "EMP03", "team": "Ops", "date": "2026-11-25", "clock_in": "09:30", "clock_out": "18:30", "actionee": "Team Lead One"}],
+            },
+        },
     }
     with patch("backend.core.email_service_extended._get_smtp_config", return_value=("", 587, "", "")):
         ok = send_weekly_dashboard_email(
@@ -142,6 +156,9 @@ def test_send_weekly_dashboard_email_mock():
     assert len(SENT_MOCK_EMAILS) == 1
     assert "Weekly Missing Hours Report | Week Ending 29 November 2026" in SENT_MOCK_EMAILS[0]["subject"]
     assert "Total Defaulters: 1" in SENT_MOCK_EMAILS[0]["body"]
+    assert "Pending Edits: 1" in SENT_MOCK_EMAILS[0]["body"]
+    assert "Org Admin / HR" in SENT_MOCK_EMAILS[0]["body"]
+    assert "Manager One" in SENT_MOCK_EMAILS[0]["body"]
     assert "Charlie" in SENT_MOCK_EMAILS[0]["body"]
 
 
@@ -238,13 +255,21 @@ def test_generate_weekly_dashboard_excel_has_sheets_and_charts():
         "defaulters": [
             {"name": "Charlie", "code": "EMP03", "team": "Ops", "designation": "Analyst", "missing_days": 2, "missing_dates": ["2026-12-08", "2026-12-09"]}
         ],
+        "pending_ops": {
+            "edit_requests": {
+                "count": 1,
+                "items": [{"employee_name": "Alice", "employee_code": "EMP01", "team": "Eng", "fields": "Phone", "actionee": "Org Admin / HR", "submitted_at": "2026-12-05"}],
+            },
+            "leave_requests": {"count": 0, "items": []},
+            "attendance_corrections": {"count": 0, "items": []},
+        },
     }
 
     xlsx_bytes = generate_weekly_dashboard_excel(data, company_name="Acme Corp", is_org_wide=True)
     assert len(xlsx_bytes) > 0
 
     wb = load_workbook(io.BytesIO(xlsx_bytes))
-    assert wb.sheetnames == ["Weekly Dashboard", "Defaulters"]
+    assert wb.sheetnames == ["Weekly Dashboard", "Defaulters", "Pending Approvals"]
 
     ws_dash = wb["Weekly Dashboard"]
     assert len(ws_dash._charts) == 2
@@ -259,8 +284,8 @@ def test_generate_weekly_dashboard_excel_has_sheets_and_charts():
 def test_run_weekly_attendance_dashboard_respects_auto_manual_and_time():
     from zoneinfo import ZoneInfo
 
-    # Monday 2026-12-07 14:05 IST
-    ist_now = datetime(2026, 12, 7, 14, 5, tzinfo=ZoneInfo("Asia/Kolkata"))
+    # Monday 2026-12-07 14:00 IST
+    ist_now = datetime(2026, 12, 7, 14, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
 
     tenant_cfgs = {
         # Auto, Monday 14:00 -> SHOULD RUN
@@ -294,3 +319,50 @@ def test_run_weekly_attendance_dashboard_respects_auto_manual_and_time():
 
     mock_dispatch.assert_called_once()
     assert mock_dispatch.call_args.kwargs["tenant_id"] == "t_auto_due"
+
+
+def test_manager_with_zero_defaulters_but_pending_approvals_is_notified():
+    mock_service = MagicMock()
+    mock_service.get_weekly_dashboard_summary.return_value = {
+        "rows": [{"quarter": "Q4", "week_label": "Wk 49", "total_employees": 5, "leave_applied": 1, "attendance_logged": 5, "attendance_missing": 0}],
+        "latest_week": {"quarter": "Q4", "week_label": "Wk 49", "total_employees": 5, "leave_applied": 1, "attendance_logged": 5, "attendance_missing": 0},
+        "defaulters": [],
+        "pending_ops": {
+            "edit_requests": {"count": 0, "items": []},
+            "leave_requests": {
+                "count": 1,
+                "items": [{"employee_name": "Sales Rep", "employee_code": "SLS01", "team": "Sales", "leave_type": "Casual Leave", "start_date": "2026-12-08", "end_date": "2026-12-09", "duration_days": 2, "actionee": "Manager Three"}],
+            },
+            "attendance_corrections": {"count": 0, "items": []},
+        },
+    }
+
+    mock_repo = MagicMock()
+    mock_repo.get_tenant_org_admins.return_value = [{"email": "admin@acme.com", "name": "Admin"}]
+    mock_repo.get_employees_for_reporting.return_value = [
+        {"employee_code": "MGR03", "name": "Manager Three", "email_id": "mgr3@acme.com", "team": "Sales", "reporting_manager": None},
+        {"employee_code": "SLS01", "name": "Sales Rep", "email_id": "sls1@acme.com", "team": "Sales", "reporting_manager": "MGR03"},
+    ]
+
+    cfg = {
+        "email_enabled": True,
+        "in_app_enabled": True,
+        "recipient_roles": ["org_admin", "manager", "employee"],
+        "custom_emails": [],
+    }
+
+    with patch("backend.core.scheduler_jobs.get_tenant_notification_setting", return_value=cfg), \
+         patch("backend.core.scheduler_jobs.AttendanceService", return_value=mock_service), \
+         patch("backend.core.scheduler_jobs.AttendanceRepository", return_value=mock_repo), \
+         patch("backend.core.scheduler_jobs.send_weekly_dashboard_email", return_value=True) as mock_send, \
+         patch("backend.core.scheduler_jobs.add_notification") as mock_notif:
+        res = send_weekly_dashboard_for_tenant("tenant_acme", company_name="Acme Corp")
+
+    # 1 org admin + 1 manager (MGR03 has 0 defaulters but 1 pending leave approval) = 2 emails
+    assert res["emails_sent"] == 2
+    assert mock_send.call_count == 2
+    assert mock_send.call_args_list[1].kwargs["to_email"] == "mgr3@acme.com"
+    assert mock_send.call_args_list[1].kwargs["dashboard_data"]["defaulters"] == []
+    assert mock_send.call_args_list[1].kwargs["dashboard_data"]["pending_ops"]["leave_requests"]["count"] == 1
+    assert res["in_app_sent"] == 2
+    assert mock_notif.call_count == 2
