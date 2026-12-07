@@ -2,8 +2,11 @@ import psycopg2
 from psycopg2.extras import RealDictCursor, register_default_jsonb
 from psycopg2.pool import ThreadedConnectionPool
 import json
+import logging
 import os
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # Register JSONB adapter globally
 register_default_jsonb()
@@ -105,6 +108,18 @@ def get_db_connection():
     conn = pool.getconn()
     return PooledConnectionWrapper(conn, pool)
 
+def _execute_optional_sql(cur, savepoint_name, statements, warning_prefix):
+    """Run optional DDL statements inside a savepoint so failures do not abort the migration transaction."""
+    try:
+        cur.execute(f"SAVEPOINT {savepoint_name}")
+        for stmt in statements:
+            cur.execute(stmt)
+        cur.execute(f"RELEASE SAVEPOINT {savepoint_name}")
+    except Exception as e:
+        cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name}")
+        logger.warning(f"{warning_prefix}: {e}")
+
+
 def create_tables(schema_name='public'):
     """Initializes the database schema for PostgreSQL."""
     conn = get_db_connection()
@@ -120,10 +135,12 @@ def create_tables(schema_name='public'):
 
         # --- Master Registry (Only in Public) ---
         if schema_name == 'public':
-            try:
-                cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-            except Exception as e:
-                logger.warning(f"pgvector extension creation notice: {e}")
+            _execute_optional_sql(
+                cur,
+                "pgvector_ext",
+                ["CREATE EXTENSION IF NOT EXISTS vector;"],
+                "pgvector extension creation notice",
+            )
             cur.execute('''
                 CREATE TABLE IF NOT EXISTS tenants (
                     id TEXT PRIMARY KEY, -- tenant_acme_corp
@@ -444,11 +461,15 @@ def create_tables(schema_name='public'):
         cur.execute("ALTER TABLE candidates DROP COLUMN IF EXISTS work_authorization")
         cur.execute("ALTER TABLE candidates DROP COLUMN IF EXISTS github_url")
         cur.execute("ALTER TABLE candidates DROP COLUMN IF EXISTS skills")
-        try:
-            cur.execute("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS embedding vector(768)")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_candidates_embedding ON candidates USING hnsw (embedding vector_cosine_ops)")
-        except Exception as e:
-            logger.warning(f"Could not create candidate vector column/index: {e}")
+        _execute_optional_sql(
+            cur,
+            "pgvector_col",
+            [
+                "ALTER TABLE candidates ADD COLUMN IF NOT EXISTS embedding vector(768)",
+                "CREATE INDEX IF NOT EXISTS idx_candidates_embedding ON candidates USING hnsw (embedding vector_cosine_ops)",
+            ],
+            "Could not create candidate vector column/index",
+        )
 
         # 3.0.1) Skill Taxonomy
         cur.execute('''
@@ -480,10 +501,14 @@ def create_tables(schema_name='public'):
         ''')
         cur.execute("ALTER TABLE skill_graph_edges ADD COLUMN IF NOT EXISTS weight DECIMAL(5, 4) DEFAULT 0.5000")
         cur.execute("ALTER TABLE skill_graph_edges ADD COLUMN IF NOT EXISTS evidence_count INTEGER DEFAULT 1")
-        try:
-            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_graph_unique ON skill_graph_edges(from_skill_id, to_skill_id, relation)")
-        except Exception:
-            pass
+        _execute_optional_sql(
+            cur,
+            "skill_graph_unique_idx",
+            [
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_graph_unique ON skill_graph_edges(from_skill_id, to_skill_id, relation)"
+            ],
+            "Could not create unique index on skill_graph_edges",
+        )
 
         # 3.0.2.a) Tenant Skill Demand Time-Series
         cur.execute('''

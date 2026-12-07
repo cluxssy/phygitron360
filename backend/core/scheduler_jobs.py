@@ -147,19 +147,78 @@ def run_bimonthly_report():
             print(f"Error sending bimonthly report for tenant {tenant_id}: {e}")
 
 
+def _resolve_immediate_manager_code(
+    emp_code: str,
+    by_code: dict,
+    by_name: dict,
+) -> str:
+    """Return the immediate reporting_manager's employee_code (1 level up), if any."""
+    curr = by_code.get(emp_code)
+    if not curr:
+        return ""
+    mgr_ref = (curr.get("reporting_manager") or "").strip()
+    if not mgr_ref:
+        return ""
+    mgr_obj = by_code.get(mgr_ref) or by_name.get(mgr_ref.lower())
+    m_code = mgr_obj.get("employee_code") if mgr_obj else mgr_ref
+    return m_code if m_code and m_code != emp_code else ""
+
+
+def _collect_upper_manager_codes(
+    emp_code: str,
+    by_code: dict,
+    by_name: dict,
+) -> list:
+    """
+    Walk up reporting_manager links starting ABOVE the immediate manager (2+ levels up)
+    to return all upper-hierarchy manager employee_codes (PM, Senior Manager, AVP, VP, etc.).
+    """
+    immediate_code = _resolve_immediate_manager_code(emp_code, by_code, by_name)
+    if not immediate_code:
+        return []
+    upper = []
+    visited = {emp_code, immediate_code}
+    curr = by_code.get(immediate_code)
+    while curr:
+        mgr_ref = (curr.get("reporting_manager") or "").strip()
+        if not mgr_ref:
+            break
+        mgr_obj = by_code.get(mgr_ref) or by_name.get(mgr_ref.lower())
+        if mgr_obj:
+            m_code = mgr_obj.get("employee_code")
+            if not m_code or m_code in visited:
+                break
+            visited.add(m_code)
+            upper.append(m_code)
+            curr = mgr_obj
+        else:
+            if mgr_ref not in visited:
+                visited.add(mgr_ref)
+                upper.append(mgr_ref)
+            break
+    return upper
+
+
 def send_weekly_dashboard_for_tenant(
     tenant_id: str,
     company_name: str = None,
     reference_date: datetime = None,
 ) -> dict:
     """
-    Compute and dispatch the Weekly Attendance Dashboard & Defaulters for a single tenant,
-    respecting the tenant's notification_settings for `weekly_attendance_dashboard`.
+    Compute and dispatch the Weekly Missing Hours Report & Defaulters for a single tenant
+    in a 3-tier hierarchy (works for any custom role/reporting tree):
+    1. Org Admins (+ custom_emails): full organization-wide report + .xlsx dashboard.
+    2. Per Department with defaulters: ONE email with
+       To = defaulter employees in that department (1 email per employee)
+       CC = ONLY their immediate reporting_manager (1 level up).
+    3. Upper-Hierarchy Managers (2+ levels up: PM, Senior Mgr, AVP, VP, etc.):
+       each receives ONE rollup email + .xlsx dashboard scoped to all defaulters
+       under their reporting subtree (skipped if 0 defaulters under them).
     """
     cfg = get_tenant_notification_setting(tenant_id, "weekly_attendance_dashboard")
     email_enabled = bool(cfg.get("email_enabled", True))
     in_app_enabled = bool(cfg.get("in_app_enabled", True))
-    allowed_roles = set(cfg.get("recipient_roles", ["org_admin", "manager"]))
+    allowed_roles = set(cfg.get("recipient_roles", ["org_admin", "manager", "employee"]))
     custom_emails = cfg.get("custom_emails", [])
 
     if not email_enabled and not in_app_enabled:
@@ -168,22 +227,36 @@ def send_weekly_dashboard_for_tenant(
     service = AttendanceService(tenant_id=tenant_id)
     repo = AttendanceRepository()
     resolved_company = company_name or repo.get_company_name(tenant_id)
-    sent_emails = set()
     emails_sent = 0
     in_app_sent = 0
 
-    # 1. Org-Wide Dashboard to Org Admins & Custom Recipients
-    if "org_admin" in allowed_roles or custom_emails:
-        org_dashboard = service.get_weekly_dashboard_summary(reference_date=reference_date, manager_code=None)
-        latest = org_dashboard.get("latest_week") or {}
-        defaulters = org_dashboard.get("defaulters") or []
-        week_tag = f"{latest.get('quarter', '')} {latest.get('week_label', '')}".strip()
+    org_dashboard = service.get_weekly_dashboard_summary(reference_date=reference_date, manager_code=None)
+    org_latest = org_dashboard.get("latest_week") or {}
+    org_defaulters = org_dashboard.get("defaulters") or []
+    org_week_tag = f"{org_latest.get('quarter', '')} {org_latest.get('week_label', '')}".strip()
 
+    # Build reporting hierarchy lookup once
+    all_emps = repo.get_employees_for_reporting(None, tenant_id) or []
+    by_code = {e["employee_code"]: e for e in all_emps if e.get("employee_code")}
+    by_name = {e["name"].strip().lower(): e for e in all_emps if e.get("name")}
+
+    def _resolve_email(code: str) -> str:
+        emp = by_code.get(code)
+        em = (emp.get("email_id") if emp else None) or repo.get_employee_email(code, tenant_id) or ""
+        return em.strip().lower()
+
+    def _resolve_name(code: str) -> str:
+        emp = by_code.get(code)
+        return (emp.get("name") if emp else None) or repo.get_employee_name(code, tenant_id) or "Manager"
+
+    # 1. Org-Wide Report to Org Admins & Custom Recipients
+    org_admin_emails = set()
+    if "org_admin" in allowed_roles or custom_emails:
         if email_enabled:
             if "org_admin" in allowed_roles:
                 for admin in repo.get_tenant_org_admins(tenant_id):
-                    admin_email = (admin.get("email") or "").strip()
-                    if not admin_email or admin_email.lower() in sent_emails:
+                    admin_email = (admin.get("email") or "").strip().lower()
+                    if not admin_email or admin_email in org_admin_emails:
                         continue
                     admin_name = admin.get("name") or f"{resolved_company} Administrator"
                     if send_weekly_dashboard_email(
@@ -194,11 +267,11 @@ def send_weekly_dashboard_for_tenant(
                         is_org_wide=True,
                     ):
                         emails_sent += 1
-                    sent_emails.add(admin_email.lower())
+                    org_admin_emails.add(admin_email)
 
             for ce in custom_emails:
                 ce_clean = ce.strip().lower()
-                if not ce_clean or ce_clean in sent_emails:
+                if not ce_clean or ce_clean in org_admin_emails:
                     continue
                 if send_weekly_dashboard_email(
                     to_email=ce_clean,
@@ -208,20 +281,21 @@ def send_weekly_dashboard_for_tenant(
                     is_org_wide=True,
                 ):
                     emails_sent += 1
-                sent_emails.add(ce_clean)
+                org_admin_emails.add(ce_clean)
 
         if in_app_enabled and "org_admin" in allowed_roles:
-            def_names = ", ".join(d["name"] for d in defaulters[:5])
-            if len(defaulters) > 5:
-                def_names += f" +{len(defaulters) - 5} more"
+            def_names = ", ".join(d["name"] for d in org_defaulters[:5])
+            if len(org_defaulters) > 5:
+                def_names += f" +{len(org_defaulters) - 5} more"
             summary_msg = (
-                f"{week_tag}: {latest.get('attendance_logged', 0)}/{latest.get('total_employees', 0)} logged, "
-                f"{latest.get('leave_applied', 0)} on leave, {latest.get('attendance_missing', 0)} missing."
+                f"{org_week_tag} | Total Defaulters: {len(org_defaulters)} "
+                f"({org_latest.get('attendance_logged', 0)}/{org_latest.get('total_employees', 0)} logged, "
+                f"{org_latest.get('leave_applied', 0)} on leave)."
             )
-            if defaulters:
+            if org_defaulters:
                 summary_msg += f" Defaulters: {def_names}."
             add_notification(
-                title=f"Weekly Attendance Dashboard ({week_tag})",
+                title=f"Weekly Missing Hours Report ({org_week_tag})",
                 message=summary_msg,
                 employee_code=None,
                 n_type="AdminAlert",
@@ -230,44 +304,140 @@ def send_weekly_dashboard_for_tenant(
             )
             in_app_sent += 1
 
-    # 2. Team-Specific Dashboard to Line Managers
-    if "manager" in allowed_roles:
-        for manager_code in repo.get_all_managers(tenant_id):
-            team_dashboard = service.get_weekly_dashboard_summary(reference_date=reference_date, manager_code=manager_code)
-            latest = team_dashboard.get("latest_week") or {}
-            if latest.get("total_employees", 0) == 0:
+    # 2. Group Defaulters by Department:
+    #    ONE email per department -> To: defaulters in that department, CC: ONLY their immediate manager
+    dept_groups = {}
+    for d in org_defaulters:
+        dept_name = (d.get("team") or "").strip() or "General"
+        dept_groups.setdefault(dept_name, []).append(d)
+
+    emailed_defaulters = set()
+    notified_managers = set()
+    # Map upper_manager_code -> list of subtree defaulters (2+ levels below them)
+    upper_manager_defaulters = {}
+
+    for dept_name, dept_defaulters in dept_groups.items():
+        to_emails = []
+        cc_emails = []
+        dept_immediate_mgr_codes = []
+
+        for d in dept_defaulters:
+            emp_code = d.get("code")
+            if not emp_code:
                 continue
-            defaulters = team_dashboard.get("defaulters") or []
-            week_tag = f"{latest.get('quarter', '')} {latest.get('week_label', '')}".strip()
+            if "employee" in allowed_roles:
+                emp_email = _resolve_email(emp_code)
+                if emp_email and emp_email not in emailed_defaulters and emp_email not in to_emails:
+                    to_emails.append(emp_email)
+                    emailed_defaulters.add(emp_email)
 
-            manager_email = (repo.get_employee_email(manager_code, tenant_id) or "").strip()
-            manager_name = repo.get_employee_name(manager_code, tenant_id) or "Manager"
+            if "manager" in allowed_roles:
+                imm_code = _resolve_immediate_manager_code(emp_code, by_code, by_name)
+                if imm_code:
+                    if imm_code not in dept_immediate_mgr_codes:
+                        dept_immediate_mgr_codes.append(imm_code)
+                    imm_email = _resolve_email(imm_code)
+                    if imm_email and imm_email not in to_emails and imm_email not in cc_emails:
+                        cc_emails.append(imm_email)
 
-            if email_enabled and manager_email and manager_email.lower() not in sent_emails:
+                for up_code in _collect_upper_manager_codes(emp_code, by_code, by_name):
+                    upper_manager_defaulters.setdefault(up_code, []).append(d)
+
+        # Send ONE email for this department (To: defaulters, CC: immediate managers only)
+        if email_enabled and (to_emails or cc_emails):
+            dept_dashboard = {
+                "rows": org_dashboard.get("rows") or [],
+                "latest_week": org_latest,
+                "defaulters": dept_defaulters,
+            }
+            primary_to = to_emails if to_emails else cc_emails
+            primary_cc = cc_emails if to_emails else []
+            if send_weekly_dashboard_email(
+                to_email=primary_to,
+                recipient_name=f"{dept_name} Team",
+                dashboard_data=dept_dashboard,
+                company_name=resolved_company,
+                is_org_wide=False,
+                cc_emails=primary_cc,
+                department_label=dept_name,
+            ):
+                emails_sent += 1
+
+        # In-app notifications for immediate managers & defaulters
+        if in_app_enabled:
+            if "manager" in allowed_roles:
+                def_names = ", ".join(d["name"] for d in dept_defaulters[:5])
+                if len(dept_defaulters) > 5:
+                    def_names += f" +{len(dept_defaulters) - 5} more"
+                for m_code in dept_immediate_mgr_codes:
+                    if m_code in notified_managers:
+                        continue
+                    notified_managers.add(m_code)
+                    add_notification(
+                        title=f"{dept_name} Missing Hours ({org_week_tag})",
+                        message=f"{dept_name} | Total Defaulters: {len(dept_defaulters)}. Defaulters: {def_names}.",
+                        employee_code=m_code,
+                        n_type="AdminAlert",
+                        tenant_id=tenant_id,
+                        event_key="weekly_attendance_dashboard",
+                    )
+                    in_app_sent += 1
+
+            if "employee" in allowed_roles:
+                for d in dept_defaulters:
+                    emp_code = d.get("code")
+                    if not emp_code:
+                        continue
+                    dates_str = ", ".join(d.get("missing_dates") or [])
+                    add_notification(
+                        title=f"Action Required: Missing Working Hours ({org_week_tag})",
+                        message=f"Your working hours were not updated in Employee Central ({d.get('missing_days', 0)} day(s): {dates_str}). Please update immediately.",
+                        employee_code=emp_code,
+                        n_type="Alert",
+                        tenant_id=tenant_id,
+                        event_key="weekly_attendance_dashboard",
+                    )
+                    in_app_sent += 1
+
+    # 3. Upper-Hierarchy Managers (PM, Senior Manager, AVP, VP, etc.):
+    #    Receive ONE subtree rollup email + .xlsx of all defaulters (employees & team leads) under them
+    if "manager" in allowed_roles:
+        for up_code, subtree_defaulters in upper_manager_defaulters.items():
+            # Deduplicate defaulters list in case of diamond/repeat references
+            seen_def_codes = set()
+            unique_defaulters = []
+            for d in subtree_defaulters:
+                c = d.get("code")
+                if c not in seen_def_codes:
+                    seen_def_codes.add(c)
+                    unique_defaulters.append(d)
+
+            up_email = _resolve_email(up_code)
+            up_name = _resolve_name(up_code)
+            if email_enabled and up_email and up_email not in org_admin_emails:
+                rollup_dashboard = {
+                    "rows": org_dashboard.get("rows") or [],
+                    "latest_week": org_latest,
+                    "defaulters": unique_defaulters,
+                }
                 if send_weekly_dashboard_email(
-                    to_email=manager_email,
-                    recipient_name=manager_name,
-                    dashboard_data=team_dashboard,
+                    to_email=up_email,
+                    recipient_name=up_name,
+                    dashboard_data=rollup_dashboard,
                     company_name=resolved_company,
                     is_org_wide=False,
                 ):
                     emails_sent += 1
-                sent_emails.add(manager_email.lower())
 
-            if in_app_enabled:
-                def_names = ", ".join(d["name"] for d in defaulters[:5])
-                if len(defaulters) > 5:
-                    def_names += f" +{len(defaulters) - 5} more"
-                msg = (
-                    f"Team ({week_tag}): {latest.get('attendance_logged', 0)}/{latest.get('total_employees', 0)} logged, "
-                    f"{latest.get('attendance_missing', 0)} missing."
-                )
-                if defaulters:
-                    msg += f" Defaulters: {def_names}."
+            if in_app_enabled and up_code not in notified_managers:
+                notified_managers.add(up_code)
+                def_names = ", ".join(d["name"] for d in unique_defaulters[:5])
+                if len(unique_defaulters) > 5:
+                    def_names += f" +{len(unique_defaulters) - 5} more"
                 add_notification(
-                    title=f"Team Weekly Attendance ({week_tag})",
-                    message=msg,
-                    employee_code=manager_code,
+                    title=f"Hierarchy Missing Hours Rollup ({org_week_tag})",
+                    message=f"Total Defaulters under you: {len(unique_defaulters)}. Defaulters: {def_names}.",
+                    employee_code=up_code,
                     n_type="AdminAlert",
                     tenant_id=tenant_id,
                     event_key="weekly_attendance_dashboard",
