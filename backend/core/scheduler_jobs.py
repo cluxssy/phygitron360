@@ -447,34 +447,56 @@ def send_weekly_dashboard_for_tenant(
     return {"emails_sent": emails_sent, "in_app_sent": in_app_sent, "skipped": False}
 
 
-def run_weekly_attendance_dashboard():
-    """Scheduled Tuesday 2:00 PM IST job: dispatch Weekly Attendance Dashboard per active tenant."""
-    today = datetime.now()
-    iso_year, iso_week, _ = today.isocalendar()
+def run_weekly_attendance_dashboard(now: datetime = None):
+    """
+    Scheduled per-minute IST checker: for each active tenant whose
+    `weekly_attendance_dashboard` setting is `schedule_mode == 'auto'` and matches
+    the configured `schedule_day` and `schedule_time` (HH:MM IST), dispatch once per ISO week.
+    Tenants set to 'manual' are skipped and only run via the manual trigger endpoint.
+    """
+    from zoneinfo import ZoneInfo
 
-    conn = get_db_connection()
-    try:
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT id FROM public.weekly_report_log WHERE year = %s AND iso_week = %s",
-            (iso_year, iso_week),
-        )
-        if cur.fetchone():
-            return  # Already sent for this ISO week
-        cur.execute(
-            "INSERT INTO public.weekly_report_log (year, iso_week) VALUES (%s, %s)",
-            (iso_year, iso_week),
-        )
-        conn.commit()
-    except Exception as e:
-        print(f"Error checking/inserting weekly_report_log: {e}")
-        return
-    finally:
-        conn.close()
+    ist_now = now or datetime.now(ZoneInfo("Asia/Kolkata"))
+    day_codes = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    curr_day = day_codes[ist_now.weekday()]
+    curr_hhmm = ist_now.strftime("%H:%M")
+    iso_year, iso_week, _ = ist_now.isocalendar()
 
     for tenant_id, company_name in get_active_tenants():
         try:
-            send_weekly_dashboard_for_tenant(tenant_id=tenant_id, company_name=company_name)
+            cfg = get_tenant_notification_setting(tenant_id, "weekly_attendance_dashboard")
+            if cfg.get("schedule_mode", "auto") != "auto":
+                continue
+            if cfg.get("schedule_day", "mon") != curr_day:
+                continue
+            target_time = cfg.get("schedule_time", "09:00")
+            if curr_hhmm < target_time:
+                continue
+
+            # Per-tenant idempotency check for (tenant_id, iso_year, iso_week)
+            conn = get_db_connection()
+            already_sent = False
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT id FROM public.weekly_report_log WHERE tenant_id = %s AND year = %s AND iso_week = %s",
+                    (tenant_id, iso_year, iso_week),
+                )
+                if cur.fetchone():
+                    already_sent = True
+                else:
+                    cur.execute(
+                        "INSERT INTO public.weekly_report_log (tenant_id, year, iso_week) VALUES (%s, %s, %s)",
+                        (tenant_id, iso_year, iso_week),
+                    )
+                    conn.commit()
+            finally:
+                conn.close()
+
+            if already_sent:
+                continue
+
+            send_weekly_dashboard_for_tenant(tenant_id=tenant_id, company_name=company_name, reference_date=ist_now)
         except Exception as e:
             print(f"Error sending weekly attendance dashboard for tenant {tenant_id}: {e}")
 

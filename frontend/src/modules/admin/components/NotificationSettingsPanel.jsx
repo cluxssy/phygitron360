@@ -1,7 +1,17 @@
 import React, { useEffect, useState } from "react";
-import { Bell, Mail, Save, Send, ShieldCheck, Users } from "lucide-react";
+import { Bell, Clock, Mail, Save, Send, ShieldCheck, Users } from "lucide-react";
 import toast from "react-hot-toast";
 import api from "../../../core/api/axios";
+
+const DAY_OPTIONS = [
+  { value: "mon", label: "Monday" },
+  { value: "tue", label: "Tuesday" },
+  { value: "wed", label: "Wednesday" },
+  { value: "thu", label: "Thursday" },
+  { value: "fri", label: "Friday" },
+  { value: "sat", label: "Saturday" },
+  { value: "sun", label: "Sunday" },
+];
 
 const ROLE_LABELS = {
   org_admin: "Org Admins",
@@ -47,6 +57,14 @@ export default function NotificationSettingsPanel() {
     );
   };
 
+  const updateField = (eventKey, field, value) => {
+    setSettings((prev) =>
+      prev.map((item) =>
+        item.event_key === eventKey ? { ...item, [field]: value } : item
+      )
+    );
+  };
+
   const toggleRecipientRole = (eventKey, role) => {
     setSettings((prev) =>
       prev.map((item) => {
@@ -79,6 +97,13 @@ export default function NotificationSettingsPanel() {
             in_app_enabled: item.supports_in_app ? Boolean(item.in_app_enabled) : false,
             recipient_roles: item.recipient_roles || [],
             custom_emails: customEmails,
+            ...(item.supports_schedule
+              ? {
+                  schedule_mode: item.schedule_mode || "auto",
+                  schedule_day: item.schedule_day || "mon",
+                  schedule_time: item.schedule_time || "09:00",
+                }
+              : {}),
           };
         }),
       };
@@ -274,6 +299,49 @@ export default function NotificationSettingsPanel() {
                     </div>
                   )}
                 </div>
+
+                {/* Auto / Manual Schedule Controls */}
+                {item.supports_schedule && (
+                  <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-[#f3f0ff]">
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#6b7280]">
+                      <Clock size={12} className="text-[#7c3aed]" />
+                      Trigger Schedule:
+                    </span>
+                    <select
+                      value={item.schedule_mode || "auto"}
+                      onChange={(e) => updateField(item.event_key, "schedule_mode", e.target.value)}
+                      className="px-3 py-1.5 text-xs font-semibold border border-[#e5e7eb] rounded-lg bg-white text-[#111827] focus:outline-none focus:border-[#7c3aed]"
+                    >
+                      <option value="auto">Automatic (Scheduled)</option>
+                      <option value="manual">Manual Only</option>
+                    </select>
+
+                    {(item.schedule_mode || "auto") === "auto" && (
+                      <>
+                        <select
+                          value={item.schedule_day || "mon"}
+                          onChange={(e) => updateField(item.event_key, "schedule_day", e.target.value)}
+                          className="px-3 py-1.5 text-xs font-semibold border border-[#e5e7eb] rounded-lg bg-white text-[#111827] focus:outline-none focus:border-[#7c3aed]"
+                        >
+                          {DAY_OPTIONS.map((d) => (
+                            <option key={d.value} value={d.value}>
+                              {d.label}
+                            </option>
+                          ))}
+                        </select>
+                        <div className="inline-flex items-center gap-1.5">
+                          <input
+                            type="time"
+                            value={item.schedule_time || "09:00"}
+                            onChange={(e) => updateField(item.event_key, "schedule_time", e.target.value)}
+                            className="px-2.5 py-1.5 text-xs font-semibold border border-[#e5e7eb] rounded-lg bg-white text-[#111827] focus:outline-none focus:border-[#7c3aed]"
+                          />
+                          <span className="text-[11px] font-semibold text-[#6b7280]">IST</span>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
           </div>

@@ -7,7 +7,7 @@ from backend.common.utils.excel_utils import generate_weekly_dashboard_excel
 
 from backend.core.notification_settings import EVENT_CATALOG_MAP
 from backend.core.email_service_extended import send_weekly_dashboard_email, SENT_MOCK_EMAILS
-from backend.core.scheduler_jobs import send_weekly_dashboard_for_tenant
+from backend.core.scheduler_jobs import send_weekly_dashboard_for_tenant, run_weekly_attendance_dashboard
 from backend.modules.deploy.services.attendance_service import AttendanceService
 from backend.modules.deploy.services.notification_service import add_notification
 
@@ -254,3 +254,43 @@ def test_generate_weekly_dashboard_excel_has_sheets_and_charts():
     ws_def = wb["Defaulters"]
     assert ws_def["B5"].value == "Charlie"
     assert ws_def["F5"].value == 2
+
+
+def test_run_weekly_attendance_dashboard_respects_auto_manual_and_time():
+    from zoneinfo import ZoneInfo
+
+    # Monday 2026-12-07 14:05 IST
+    ist_now = datetime(2026, 12, 7, 14, 5, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    tenant_cfgs = {
+        # Auto, Monday 14:00 -> SHOULD RUN
+        "t_auto_due": {"schedule_mode": "auto", "schedule_day": "mon", "schedule_time": "14:00"},
+        # Auto, Monday 15:00 -> NOT YET
+        "t_auto_later": {"schedule_mode": "auto", "schedule_day": "mon", "schedule_time": "15:00"},
+        # Auto, Tuesday 09:00 -> WRONG DAY
+        "t_wrong_day": {"schedule_mode": "auto", "schedule_day": "tue", "schedule_time": "09:00"},
+        # Manual only -> SKIPPED
+        "t_manual": {"schedule_mode": "manual", "schedule_day": "mon", "schedule_time": "09:00"},
+    }
+
+    mock_conn = MagicMock()
+    mock_cur = MagicMock()
+    mock_conn.cursor.return_value = mock_cur
+    mock_cur.fetchone.return_value = None  # not sent yet
+
+    with patch(
+        "backend.core.scheduler_jobs.get_active_tenants",
+        return_value=[(k, k) for k in tenant_cfgs],
+    ), patch(
+        "backend.core.scheduler_jobs.get_tenant_notification_setting",
+        side_effect=lambda tid, _key: tenant_cfgs[tid],
+    ), patch(
+        "backend.core.scheduler_jobs.get_db_connection",
+        return_value=mock_conn,
+    ), patch(
+        "backend.core.scheduler_jobs.send_weekly_dashboard_for_tenant"
+    ) as mock_dispatch:
+        run_weekly_attendance_dashboard(now=ist_now)
+
+    mock_dispatch.assert_called_once()
+    assert mock_dispatch.call_args.kwargs["tenant_id"] == "t_auto_due"
