@@ -224,6 +224,9 @@ class NotificationSettingItemUpdate(BaseModel):
     in_app_enabled: Optional[bool] = None
     recipient_roles: Optional[List[str]] = None
     custom_emails: Optional[List[str]] = None
+    schedule_mode: Optional[str] = None
+    schedule_day: Optional[str] = None
+    schedule_time: Optional[str] = None
 
 
 class NotificationSettingsBulkUpdate(BaseModel):

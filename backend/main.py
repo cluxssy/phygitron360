@@ -220,7 +220,7 @@ async def start_background_workers():
     # Start APScheduler tasks
     scheduler.add_job(run_missed_clockout_check, CronTrigger(hour="17,21", minute=0))
     scheduler.add_job(run_bimonthly_report, CronTrigger(hour=9, minute=0))
-    scheduler.add_job(run_weekly_attendance_dashboard, CronTrigger(day_of_week="mon", hour=9, minute=0))
+    scheduler.add_job(run_weekly_attendance_dashboard, CronTrigger(minute="*"))
     scheduler.add_job(run_weekly_market_pulse_sync, CronTrigger(day_of_week="mon", hour=3, minute=0))
     scheduler.start()
 

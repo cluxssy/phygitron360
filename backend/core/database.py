@@ -1710,12 +1710,16 @@ def create_tables(schema_name='public'):
         cur.execute('''
             CREATE TABLE IF NOT EXISTS weekly_report_log (
                 id SERIAL PRIMARY KEY,
+                tenant_id TEXT NOT NULL DEFAULT 'public',
                 year INTEGER NOT NULL,
                 iso_week INTEGER NOT NULL,
                 sent_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(year, iso_week)
+                UNIQUE(tenant_id, year, iso_week)
             )
         ''')
+        cur.execute("ALTER TABLE weekly_report_log ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'public'")
+        cur.execute("ALTER TABLE weekly_report_log DROP CONSTRAINT IF EXISTS weekly_report_log_year_iso_week_key")
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_weekly_report_log_tenant_week ON weekly_report_log(tenant_id, year, iso_week)")
 
         # --- Per-Tenant Notification Settings Table ---
         cur.execute('''
@@ -1725,10 +1729,16 @@ def create_tables(schema_name='public'):
                 in_app_enabled BOOLEAN NOT NULL DEFAULT TRUE,
                 recipient_roles TEXT[] NOT NULL DEFAULT '{}'::text[],
                 custom_emails TEXT[] NOT NULL DEFAULT '{}'::text[],
+                schedule_mode TEXT NOT NULL DEFAULT 'auto',
+                schedule_day TEXT NOT NULL DEFAULT 'mon',
+                schedule_time TEXT NOT NULL DEFAULT '09:00',
                 updated_by TEXT,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
+        cur.execute("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS schedule_mode TEXT NOT NULL DEFAULT 'auto'")
+        cur.execute("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS schedule_day TEXT NOT NULL DEFAULT 'mon'")
+        cur.execute("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS schedule_time TEXT NOT NULL DEFAULT '09:00'")
 
         # --- Alterations and Indexes ---
         cur.execute("ALTER TABLE leaves ADD COLUMN IF NOT EXISTS is_retroactive BOOLEAN DEFAULT FALSE")
