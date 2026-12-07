@@ -199,6 +199,18 @@ def _collect_upper_manager_codes(
     return upper
 
 
+def _filter_pending_ops(org_pending_ops: dict, emp_codes: set) -> dict:
+    """Scope org-wide pending_ops to a specific set of employee_codes."""
+    filtered = {}
+    for key in ("edit_requests", "leave_requests", "attendance_corrections"):
+        items = [
+            it for it in ((org_pending_ops or {}).get(key) or {}).get("items", [])
+            if it.get("employee_code") in emp_codes
+        ]
+        filtered[key] = {"count": len(items), "items": items}
+    return filtered
+
+
 def send_weekly_dashboard_for_tenant(
     tenant_id: str,
     company_name: str = None,
@@ -312,6 +324,7 @@ def send_weekly_dashboard_for_tenant(
         dept_groups.setdefault(dept_name, []).append(d)
 
     emailed_defaulters = set()
+    emailed_managers = set(org_admin_emails)
     notified_managers = set()
     # Map upper_manager_code -> list of subtree defaulters (2+ levels below them)
     upper_manager_defaulters = {}
@@ -339,16 +352,22 @@ def send_weekly_dashboard_for_tenant(
                     imm_email = _resolve_email(imm_code)
                     if imm_email and imm_email not in to_emails and imm_email not in cc_emails:
                         cc_emails.append(imm_email)
+                        emailed_managers.add(imm_email)
 
                 for up_code in _collect_upper_manager_codes(emp_code, by_code, by_name):
                     upper_manager_defaulters.setdefault(up_code, []).append(d)
 
         # Send ONE email for this department (To: defaulters, CC: immediate managers only)
         if email_enabled and (to_emails or cc_emails):
+            dept_emp_codes = {
+                e["employee_code"] for e in all_emps
+                if ((e.get("team") or "").strip() or "General") == dept_name
+            } | {d.get("code") for d in dept_defaulters if d.get("code")}
             dept_dashboard = {
                 "rows": org_dashboard.get("rows") or [],
                 "latest_week": org_latest,
                 "defaulters": dept_defaulters,
+                "pending_ops": _filter_pending_ops(org_dashboard.get("pending_ops") or {}, dept_emp_codes),
             }
             primary_to = to_emails if to_emails else cc_emails
             primary_cc = cc_emails if to_emails else []
@@ -415,10 +434,18 @@ def send_weekly_dashboard_for_tenant(
             up_email = _resolve_email(up_code)
             up_name = _resolve_name(up_code)
             if email_enabled and up_email and up_email not in org_admin_emails:
+                subtree_codes = {d.get("code") for d in unique_defaulters if d.get("code")}
+                for e in all_emps:
+                    ec = e.get("employee_code")
+                    if ec and up_code in _collect_upper_manager_codes(ec, by_code, by_name):
+                        subtree_codes.add(ec)
+                    elif ec and _resolve_immediate_manager_code(ec, by_code, by_name) == up_code:
+                        subtree_codes.add(ec)
                 rollup_dashboard = {
                     "rows": org_dashboard.get("rows") or [],
                     "latest_week": org_latest,
                     "defaulters": unique_defaulters,
+                    "pending_ops": _filter_pending_ops(org_dashboard.get("pending_ops") or {}, subtree_codes),
                 }
                 if send_weekly_dashboard_email(
                     to_email=up_email,
@@ -428,6 +455,7 @@ def send_weekly_dashboard_for_tenant(
                     is_org_wide=False,
                 ):
                     emails_sent += 1
+                    emailed_managers.add(up_email)
 
             if in_app_enabled and up_code not in notified_managers:
                 notified_managers.add(up_code)
@@ -438,6 +466,72 @@ def send_weekly_dashboard_for_tenant(
                     title=f"Hierarchy Missing Hours Rollup ({org_week_tag})",
                     message=f"Total Defaulters under you: {len(unique_defaulters)}. Defaulters: {def_names}.",
                     employee_code=up_code,
+                    n_type="AdminAlert",
+                    tenant_id=tenant_id,
+                    event_key="weekly_attendance_dashboard",
+                )
+                in_app_sent += 1
+
+    # 4. Managers with 0 Defaulters but Pending Leave / Attendance Correction Approvals
+    if "manager" in allowed_roles:
+        org_pending_ops = org_dashboard.get("pending_ops") or {}
+        pending_emp_codes = set()
+        for p_key in ("leave_requests", "attendance_corrections"):
+            for it in (org_pending_ops.get(p_key) or {}).get("items", []):
+                if it.get("employee_code"):
+                    pending_emp_codes.add(it["employee_code"])
+
+        pending_only_mgr_codes = []
+        for p_emp in pending_emp_codes:
+            imm_code = _resolve_immediate_manager_code(p_emp, by_code, by_name)
+            if imm_code and imm_code not in pending_only_mgr_codes:
+                pending_only_mgr_codes.append(imm_code)
+            for up_code in _collect_upper_manager_codes(p_emp, by_code, by_name):
+                if up_code not in pending_only_mgr_codes:
+                    pending_only_mgr_codes.append(up_code)
+
+        for m_code in pending_only_mgr_codes:
+            m_email = _resolve_email(m_code)
+            m_name = _resolve_name(m_code)
+
+            # Build subtree employee codes for this manager
+            subtree_codes = set()
+            for e in all_emps:
+                ec = e.get("employee_code")
+                if not ec:
+                    continue
+                if _resolve_immediate_manager_code(ec, by_code, by_name) == m_code or m_code in _collect_upper_manager_codes(ec, by_code, by_name):
+                    subtree_codes.add(ec)
+
+            mgr_pending_ops = _filter_pending_ops(org_pending_ops, subtree_codes)
+            leave_cnt = (mgr_pending_ops.get("leave_requests") or {}).get("count", 0)
+            corr_cnt = (mgr_pending_ops.get("attendance_corrections") or {}).get("count", 0)
+            if leave_cnt == 0 and corr_cnt == 0:
+                continue
+
+            if email_enabled and m_email and m_email not in emailed_managers and m_email not in emailed_defaulters:
+                mgr_dashboard = {
+                    "rows": org_dashboard.get("rows") or [],
+                    "latest_week": org_latest,
+                    "defaulters": [],
+                    "pending_ops": mgr_pending_ops,
+                }
+                if send_weekly_dashboard_email(
+                    to_email=m_email,
+                    recipient_name=m_name,
+                    dashboard_data=mgr_dashboard,
+                    company_name=resolved_company,
+                    is_org_wide=False,
+                ):
+                    emails_sent += 1
+                emailed_managers.add(m_email)
+
+            if in_app_enabled and m_code not in notified_managers:
+                notified_managers.add(m_code)
+                add_notification(
+                    title=f"Pending Approvals ({org_week_tag})",
+                    message=f"0 defaulters in your team, but you have {leave_cnt} pending leave(s) and {corr_cnt} pending correction(s) to review.",
+                    employee_code=m_code,
                     n_type="AdminAlert",
                     tenant_id=tenant_id,
                     event_key="weekly_attendance_dashboard",
@@ -470,7 +564,7 @@ def run_weekly_attendance_dashboard(now: datetime = None):
             if cfg.get("schedule_day", "mon") != curr_day:
                 continue
             target_time = cfg.get("schedule_time", "09:00")
-            if curr_hhmm < target_time:
+            if curr_hhmm != target_time:
                 continue
 
             # Per-tenant idempotency check for (tenant_id, iso_year, iso_week)

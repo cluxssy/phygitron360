@@ -94,12 +94,17 @@ def build_white_label_html(
     body_html: str,
     company_name: str,
     fallback_url: str = None,
-    logo_url: str = None
+    logo_url: str = None,
+    max_width: int = 580
 ) -> str:
     """
     Wraps email content in the unified white-label design template.
+    Pass max_width=None (or 0) for full 100% container width.
     """
     logo = logo_url or get_default_logo_url()
+    table_width = str(max_width) if max_width else "100%"
+    max_width_css = f"{max_width}px" if max_width else "100%"
+    outer_padding = "40px 0" if max_width else "12px 0"
     
     fallback_section = ""
     if fallback_url:
@@ -116,10 +121,10 @@ def build_white_label_html(
     <title>{title}</title>
 </head>
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; line-height: 1.6; color: #334155; margin: 0; padding: 0; background-color: #F8FAFC;">
-    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #F8FAFC; padding: 40px 0;">
+    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #F8FAFC; padding: {outer_padding};">
         <tr>
             <td align="center">
-                <table width="580" cellpadding="0" cellspacing="0" border="0" style="max-width: 580px; width: 100%; background-color: #FFFFFF; border-top: 4px solid #7000FF; border-left: 1px solid #E2E8F0; border-right: 1px solid #E2E8F0; border-bottom: 1px solid #E2E8F0; border-radius: 4px; text-align: left;">
+                <table width="{table_width}" cellpadding="0" cellspacing="0" border="0" style="max-width: {max_width_css}; width: 100%; background-color: #FFFFFF; border-top: 4px solid #7000FF; border-left: 1px solid #E2E8F0; border-right: 1px solid #E2E8F0; border-bottom: 1px solid #E2E8F0; border-radius: 4px; text-align: left;">
 
                     <!-- LOGO HEADER (Real HTTPS Asset — zero attachments) -->
                     <tr>
