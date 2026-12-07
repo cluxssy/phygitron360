@@ -653,18 +653,28 @@ def send_relieving_letter_email(
 # ---------------------------------------------------------------------------
 
 def send_weekly_dashboard_email(
-    to_email: str,
+    to_email,
     recipient_name: str,
     dashboard_data: dict,
     company_name: str = "Phygitron 360",
     is_org_wide: bool = False,
+    cc_emails: Optional[list] = None,
+    department_label: Optional[str] = None,
 ) -> bool:
     """
     Weekly Missing Hours Report (Published Every Monday)
     Crisp email body with Total Defaulters count on top and the Pending Updates table,
     plus the detailed Excel dashboard (.xlsx) with charts attached.
+    Supports a single `to_email` string or a list of `to_email` recipients, plus optional `cc_emails`.
     """
     from datetime import datetime as _dt
+
+    to_list = [e.strip().lower() for e in (to_email if isinstance(to_email, (list, tuple)) else [to_email]) if e and str(e).strip()]
+    cc_list = [e.strip().lower() for e in (cc_emails or []) if e and str(e).strip() and e.strip().lower() not in to_list]
+    if not to_list:
+        return False
+    to_header = ", ".join(to_list)
+    cc_header = ", ".join(cc_list)
 
     rows = dashboard_data.get("rows") or []
     latest_week = dashboard_data.get("latest_week") or (rows[-1] if rows else {})
@@ -679,9 +689,10 @@ def send_weekly_dashboard_email(
         week_ending_str = end_date_raw or week_label
 
     total_defaulters = len(defaulters)
-    scope_label = "Organization-Wide" if is_org_wide else "Team / Department"
+    scope_label = "Organization-Wide" if is_org_wide else (f"{department_label} Department" if department_label else "Team / Department")
 
-    subject = f"Weekly Missing Hours Report | Week Ending {week_ending_str} — {company_name}"
+    dept_suffix = f" [{department_label}]" if department_label and not is_org_wide else ""
+    subject = f"Weekly Missing Hours Report | Week Ending {week_ending_str}{dept_suffix} — {company_name}"
     link = os.getenv("APP_BASE_URL", "https://app.phygitron.com/deploy")
 
     # Top Total Defaulters Count Banner
@@ -814,13 +825,15 @@ def send_weekly_dashboard_email(
 
     host, _, user, _ = _get_smtp_config()
     if not all([host, user]):
-        _mock_log(to_email, subject, text_content)
+        _mock_log(f"{to_header}" + (f" (CC: {cc_header})" if cc_header else ""), subject, text_content)
         return True
 
     try:
         msg = MIMEMultipart("mixed")
         msg["From"] = user
-        msg["To"] = to_email
+        msg["To"] = to_header
+        if cc_header:
+            msg["Cc"] = cc_header
         msg["Subject"] = subject
 
         alt = MIMEMultipart("alternative")
@@ -831,7 +844,7 @@ def send_weekly_dashboard_email(
         part = MIMEBase("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         part.set_payload(excel_bytes)
         encoders.encode_base64(part)
-        scope_slug = "Org" if is_org_wide else "Team"
+        scope_slug = "Org" if is_org_wide else (department_label or "Team").replace(" ", "_")
         safe_week = f"{quarter}_{week_label}".replace(" ", "_")
         part.add_header(
             "Content-Disposition",
@@ -840,8 +853,8 @@ def send_weekly_dashboard_email(
         msg.attach(part)
 
         if not _send_via_smtp(msg):
-            _mock_log(to_email, subject, text_content)
+            _mock_log(f"{to_header}" + (f" (CC: {cc_header})" if cc_header else ""), subject, text_content)
         return True
     except Exception as exc:
-        logger.error(f"send_weekly_dashboard_email failed for {to_email}: {exc}")
+        logger.error(f"send_weekly_dashboard_email failed for {to_header}: {exc}")
         return False
