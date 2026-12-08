@@ -992,3 +992,98 @@ def send_weekly_dashboard_email(
     except Exception as exc:
         logger.error(f"send_weekly_dashboard_email failed for {to_header}: {exc}")
         return False
+
+
+def send_profile_completion_reminder_email(
+    to_email: str,
+    employee_name: str,
+    missing_fields: list,
+    company_name: str = "Phygitron 360",
+    cadence: str = "daily_new",
+    days_since_doj: Optional[int] = None,
+) -> bool:
+    """
+    Send an incomplete profile reminder email to an employee:
+    - cadence == 'daily_new': Daily reminder during the first 5 days from DOJ
+    - cadence == 'weekly_friday': Weekly Friday reminder for existing employees (>5 days from DOJ)
+    """
+    to_email = str(to_email or "").strip().lower()
+    if not to_email:
+        return False
+
+    link = os.getenv("APP_BASE_URL", "https://app.phygitron.com/deploy")
+    is_new = cadence == "daily_new"
+
+    if is_new:
+        day_label = f"Day {days_since_doj} of 5 from Joining Date" if days_since_doj is not None else "New Joiner Reminder"
+        subject = f"Action Required: Complete Your Employee Profile ({day_label}) — {company_name}"
+        intro = (
+            f"Welcome to <strong>{company_name}</strong>! Your employee profile in <strong>Phygitron Employee Central</strong> "
+            f"is currently incomplete ({day_label}). Please complete the remaining details within your first 5 days of joining."
+        )
+    else:
+        subject = f"Weekly Reminder: Complete Your Employee Profile — {company_name}"
+        intro = (
+            f"This is a weekly reminder that your employee profile in <strong>{company_name} Employee Central</strong> "
+            f"still has pending details. Please update them at your earliest convenience."
+        )
+
+    fields_html = "".join(
+        f"<li style='margin: 4px 0; color: #334155; font-size: 13px;'>{f}</li>"
+        for f in (missing_fields or [])
+    )
+    body_html = f"""
+    <p style="font-size: 15px; color: #334155; margin: 0 0 14px 0;">Hello <strong>{employee_name}</strong>,</p>
+    <p style="font-size: 14px; color: #334155; margin: 0 0 16px 0;">{intro}</p>
+    <div style="background: #FFFBEB; border: 1px solid #FDE68A; border-left: 4px solid #D97706; border-radius: 6px; padding: 14px 18px; margin: 0 0 18px 0;">
+        <p style="font-size: 13px; font-weight: 700; color: #92400E; margin: 0 0 8px 0;">
+            Pending Profile Details ({len(missing_fields or [])}):
+        </p>
+        <ul style="margin: 0; padding-left: 18px;">
+            {fields_html}
+        </ul>
+    </div>
+    """
+    body_html += build_cta_button_html(link, "Complete My Profile &rarr;")
+
+    html_content = build_white_label_html(
+        "Complete Your Profile",
+        "Profile Completion Reminder",
+        body_html,
+        f"{company_name} HR Team",
+        link,
+    )
+
+    fields_text = "\n".join(f"- {f}" for f in (missing_fields or []))
+    body_text = (
+        f"Hello {employee_name},\n\n"
+        f"Your employee profile in {company_name} Employee Central has pending details:\n"
+        f"{fields_text}\n\n"
+        f"Please log in to complete your profile: {link}"
+    )
+    text_content = build_white_label_text(
+        "Complete Your Profile",
+        "Profile Completion Reminder",
+        body_text,
+        f"{company_name} HR Team",
+        link,
+    )
+
+    host, _, user, _ = _get_smtp_config()
+    if not all([host, user]):
+        _mock_log(to_email, subject, text_content)
+        return True
+
+    try:
+        msg = MIMEMultipart("alternative")
+        msg["From"] = user
+        msg["To"] = to_email
+        msg["Subject"] = subject
+        msg.attach(MIMEText(text_content, "plain"))
+        msg.attach(MIMEText(html_content, "html"))
+        if not _send_via_smtp(msg):
+            _mock_log(to_email, subject, text_content)
+        return True
+    except Exception as exc:
+        logger.error(f"send_profile_completion_reminder_email failed for {to_email}: {exc}")
+        return False

@@ -153,6 +153,18 @@ NOTIFICATION_EVENTS: List[Dict[str, Any]] = [
         "default_recipient_roles": ["org_admin", "employee"],
     },
     {
+        "event_key": "profile_completion_reminder",
+        "label": "Incomplete Profile Reminders",
+        "category": "Employee Central — Profiles",
+        "description": "Daily reminders for new hires (first 5 days from DOJ) and weekly Friday reminders for existing employees with incomplete profiles.",
+        "supports_email": True,
+        "supports_in_app": True,
+        "default_email_enabled": True,
+        "default_in_app_enabled": True,
+        "allowed_recipient_roles": ["employee"],
+        "default_recipient_roles": ["employee"],
+    },
+    {
         "event_key": "assessment_assigned",
         "label": "Assessment Assigned / Invitation",
         "category": "Assessment Central (Verify)",

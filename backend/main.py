@@ -116,6 +116,7 @@ from backend.core.scheduler_jobs import (
     run_bimonthly_report,
     run_weekly_attendance_dashboard,
     run_weekly_market_pulse_sync,
+    run_profile_completion_reminders,
 )
 
 scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
@@ -222,6 +223,7 @@ async def start_background_workers():
     scheduler.add_job(run_bimonthly_report, CronTrigger(hour=9, minute=0))
     scheduler.add_job(run_weekly_attendance_dashboard, CronTrigger(minute="*"))
     scheduler.add_job(run_weekly_market_pulse_sync, CronTrigger(day_of_week="mon", hour=3, minute=0))
+    scheduler.add_job(run_profile_completion_reminders, CronTrigger(hour=10, minute=0))
     scheduler.start()
 
     # Launch tenant migrations and workers asynchronously so port 8000 opens immediately
