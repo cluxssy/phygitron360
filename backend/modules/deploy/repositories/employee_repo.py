@@ -570,3 +570,77 @@ class EmployeeRepository:
             conn.commit()
         finally:
             conn.close()
+
+    def get_incomplete_profile_employees(self, tenant_id: str = 'public') -> List[Dict[str, Any]]:
+        """
+        Return all Active employees whose profile is incomplete, along with
+        human-readable `missing_fields` matching the platform's profile_complete criteria.
+        """
+        conn = get_db_connection()
+        try:
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            self._set_path(cur, tenant_id)
+            cur.execute("""
+                SELECT e.employee_code, e.name, e.email_id, e.doj, e.team,
+                       e.dob, e.contact_number, e.emergency_contact,
+                       e.current_address, e.permanent_address,
+                       e.designation, e.location, e.reporting_manager,
+                       e.pan_no, e.pf_included, e.mediclaim_included,
+                       e.cv_path, e.id_proofs, e.education_details,
+                       MAX(s.primary_skillset) AS primary_skillset
+                FROM employees e
+                LEFT JOIN skill_matrix s ON e.employee_code = s.employee_code
+                WHERE e.employment_status = 'Active'
+                GROUP BY e.employee_code, e.name, e.email_id, e.doj, e.team,
+                         e.dob, e.contact_number, e.emergency_contact,
+                         e.current_address, e.permanent_address,
+                         e.designation, e.location, e.reporting_manager,
+                         e.pan_no, e.pf_included, e.mediclaim_included,
+                         e.cv_path, e.id_proofs, e.education_details
+            """)
+            rows = cur.fetchall()
+
+            field_checks = [
+                ("dob", "Date of Birth"),
+                ("contact_number", "Contact Number"),
+                ("emergency_contact", "Emergency Contact"),
+                ("current_address", "Current Address"),
+                ("permanent_address", "Permanent Address"),
+                ("designation", "Designation"),
+                ("team", "Team / Department"),
+                ("location", "Work Location"),
+                ("reporting_manager", "Reporting Manager"),
+                ("doj", "Date of Joining"),
+                ("pan_no", "PAN Number"),
+                ("pf_included", "PF Selection"),
+                ("mediclaim_included", "Mediclaim Selection"),
+                ("cv_path", "CV / Resume"),
+                ("id_proofs", "ID Proof"),
+            ]
+
+            incomplete = []
+            for r in rows:
+                missing = [
+                    label for col, label in field_checks
+                    if not str(r.get(col) or "").strip()
+                ]
+                edu = r.get("education_details")
+                if not edu or (isinstance(edu, str) and edu.strip() in ("", "[]", "null")):
+                    missing.append("Education Details")
+                elif isinstance(edu, list) and len(edu) == 0:
+                    missing.append("Education Details")
+                if not str(r.get("primary_skillset") or "").strip():
+                    missing.append("Primary Skillset")
+
+                if missing:
+                    incomplete.append({
+                        "employee_code": r["employee_code"],
+                        "name": r.get("name") or r["employee_code"],
+                        "email": (r.get("email_id") or "").strip(),
+                        "doj": (r.get("doj") or "").strip(),
+                        "team": (r.get("team") or "").strip(),
+                        "missing_fields": missing,
+                    })
+            return incomplete
+        finally:
+            conn.close()

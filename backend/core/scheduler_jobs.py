@@ -4,7 +4,11 @@ import calendar
 from backend.core.database import get_db_connection
 from backend.modules.deploy.services.attendance_service import AttendanceService
 from backend.modules.deploy.repositories.attendance_repo import AttendanceRepository
-from backend.core.email_service_extended import send_bimonthly_report_email, send_weekly_dashboard_email
+from backend.core.email_service_extended import (
+    send_bimonthly_report_email,
+    send_weekly_dashboard_email,
+    send_profile_completion_reminder_email,
+)
 from backend.core.notification_settings import get_tenant_notification_setting
 from backend.modules.deploy.services.notification_service import add_notification
 
@@ -241,6 +245,7 @@ def send_weekly_dashboard_for_tenant(
     resolved_company = company_name or repo.get_company_name(tenant_id)
     emails_sent = 0
     in_app_sent = 0
+    dispatches = []
 
     org_dashboard = service.get_weekly_dashboard_summary(reference_date=reference_date, manager_code=None)
     org_latest = org_dashboard.get("latest_week") or {}
@@ -279,6 +284,7 @@ def send_weekly_dashboard_for_tenant(
                         is_org_wide=True,
                     ):
                         emails_sent += 1
+                        dispatches.append({"scope": "Org-Wide (Org Admin)", "to": [admin_email], "cc": [], "defaulters_count": len(org_defaulters)})
                     org_admin_emails.add(admin_email)
 
             for ce in custom_emails:
@@ -293,6 +299,7 @@ def send_weekly_dashboard_for_tenant(
                     is_org_wide=True,
                 ):
                     emails_sent += 1
+                    dispatches.append({"scope": "Org-Wide (Custom)", "to": [ce_clean], "cc": [], "defaulters_count": len(org_defaulters)})
                 org_admin_emails.add(ce_clean)
 
         if in_app_enabled and "org_admin" in allowed_roles:
@@ -381,6 +388,12 @@ def send_weekly_dashboard_for_tenant(
                 department_label=dept_name,
             ):
                 emails_sent += 1
+                dispatches.append({
+                    "scope": f"{dept_name} Department",
+                    "to": list(primary_to),
+                    "cc": list(primary_cc),
+                    "defaulters_count": len(dept_defaulters),
+                })
 
         # In-app notifications for immediate managers & defaulters
         if in_app_enabled:
@@ -456,6 +469,12 @@ def send_weekly_dashboard_for_tenant(
                 ):
                     emails_sent += 1
                     emailed_managers.add(up_email)
+                    dispatches.append({
+                        "scope": f"Rollup ({up_name})",
+                        "to": [up_email],
+                        "cc": [],
+                        "defaulters_count": len(unique_defaulters),
+                    })
 
             if in_app_enabled and up_code not in notified_managers:
                 notified_managers.add(up_code)
@@ -524,6 +543,12 @@ def send_weekly_dashboard_for_tenant(
                     is_org_wide=False,
                 ):
                     emails_sent += 1
+                    dispatches.append({
+                        "scope": f"Pending Approvals ({m_name})",
+                        "to": [m_email],
+                        "cc": [],
+                        "defaulters_count": 0,
+                    })
                 emailed_managers.add(m_email)
 
             if in_app_enabled and m_code not in notified_managers:
@@ -538,7 +563,7 @@ def send_weekly_dashboard_for_tenant(
                 )
                 in_app_sent += 1
 
-    return {"emails_sent": emails_sent, "in_app_sent": in_app_sent, "skipped": False}
+    return {"emails_sent": emails_sent, "in_app_sent": in_app_sent, "skipped": False, "dispatches": dispatches}
 
 
 def run_weekly_attendance_dashboard(now: datetime = None):
@@ -614,3 +639,135 @@ async def run_weekly_market_pulse_sync():
             await asyncio.to_thread(SkillForecastService(tenant_id=tenant_id).recompute_forecasts)
         except Exception as e:
             print(f"[MarketPulse] Recompute failed for tenant {tenant_id}: {e}", flush=True)
+
+
+def _parse_doj_date(doj_str: str):
+    """Parse common DOJ string formats into a date object, or return None."""
+    raw = (doj_str or "").strip()
+    if not raw:
+        return None
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(raw[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def send_profile_completion_reminders_for_tenant(
+    tenant_id: str,
+    company_name: str = None,
+    now: datetime = None,
+) -> dict:
+    """
+    Send incomplete profile reminders for a tenant:
+    - New employees (0 <= days_since_doj <= 5): sent DAILY.
+    - Existing employees (days_since_doj > 5 or no DOJ): sent WEEKLY on Fridays.
+    """
+    from zoneinfo import ZoneInfo
+    from backend.modules.deploy.repositories.employee_repo import EmployeeRepository
+
+    ist_now = now or datetime.now(ZoneInfo("Asia/Kolkata"))
+    today_date = ist_now.date()
+    is_friday = ist_now.weekday() == 4
+
+    cfg = get_tenant_notification_setting(tenant_id, "profile_completion_reminder")
+    email_enabled = bool(cfg.get("email_enabled", True))
+    in_app_enabled = bool(cfg.get("in_app_enabled", True))
+    if not email_enabled and not in_app_enabled:
+        return {"emails_sent": 0, "in_app_sent": 0, "skipped": True}
+
+    emp_repo = EmployeeRepository()
+    att_repo = AttendanceRepository()
+    resolved_company = company_name or att_repo.get_company_name(tenant_id)
+    incomplete_emps = emp_repo.get_incomplete_profile_employees(tenant_id)
+
+    emails_sent = 0
+    in_app_sent = 0
+
+    for emp in incomplete_emps:
+        emp_code = emp.get("employee_code")
+        emp_email = (emp.get("email") or "").strip()
+        emp_name = emp.get("name") or emp_code
+        missing_fields = emp.get("missing_fields") or []
+        if not emp_code or not missing_fields:
+            continue
+
+        doj_date = _parse_doj_date(emp.get("doj") or "")
+        days_since_doj = (today_date - doj_date).days if doj_date else None
+
+        if days_since_doj is not None and days_since_doj < 0:
+            continue  # Future joiner — hasn't joined yet
+
+        if days_since_doj is not None and 0 <= days_since_doj <= 5:
+            cadence = "daily_new"
+        else:
+            if not is_friday:
+                continue  # Existing employees only get reminded on Fridays
+            cadence = "weekly_friday"
+
+        # Daily idempotency check per (tenant_id, employee_code, reminder_date)
+        conn = get_db_connection()
+        already_sent = False
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id FROM public.profile_completion_reminder_log WHERE tenant_id = %s AND employee_code = %s AND reminder_date = %s",
+                (tenant_id, emp_code, today_date),
+            )
+            if cur.fetchone():
+                already_sent = True
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO public.profile_completion_reminder_log (tenant_id, employee_code, reminder_date, cadence)
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (tenant_id, emp_code, today_date, cadence),
+                )
+                conn.commit()
+        finally:
+            conn.close()
+
+        if already_sent:
+            continue
+
+        if email_enabled and emp_email:
+            if send_profile_completion_reminder_email(
+                to_email=emp_email,
+                employee_name=emp_name,
+                missing_fields=missing_fields,
+                company_name=resolved_company,
+                cadence=cadence,
+                days_since_doj=days_since_doj,
+            ):
+                emails_sent += 1
+
+        if in_app_enabled:
+            fields_preview = ", ".join(missing_fields[:4])
+            if len(missing_fields) > 4:
+                fields_preview += f" +{len(missing_fields) - 4} more"
+            add_notification(
+                title="Complete Your Profile Details",
+                message=f"Your profile is incomplete ({len(missing_fields)} missing: {fields_preview}). Please update it in Employee Central.",
+                employee_code=emp_code,
+                n_type="Alert",
+                tenant_id=tenant_id,
+                event_key="profile_completion_reminder",
+            )
+            in_app_sent += 1
+
+    return {"emails_sent": emails_sent, "in_app_sent": in_app_sent, "skipped": False}
+
+
+def run_profile_completion_reminders(now: datetime = None):
+    """Daily 10:00 AM IST job: remind new hires (<=5 days from DOJ) daily, and existing employees on Fridays."""
+    for tenant_id, company_name in get_active_tenants():
+        try:
+            send_profile_completion_reminders_for_tenant(
+                tenant_id=tenant_id,
+                company_name=company_name,
+                now=now,
+            )
+        except Exception as e:
+            print(f"Error running profile completion reminders for tenant {tenant_id}: {e}")

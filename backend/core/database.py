@@ -1721,6 +1721,19 @@ def create_tables(schema_name='public'):
         cur.execute("ALTER TABLE weekly_report_log DROP CONSTRAINT IF EXISTS weekly_report_log_year_iso_week_key")
         cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_weekly_report_log_tenant_week ON weekly_report_log(tenant_id, year, iso_week)")
 
+        # --- Profile Completion Reminder Log Table ---
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS profile_completion_reminder_log (
+                id SERIAL PRIMARY KEY,
+                tenant_id TEXT NOT NULL DEFAULT 'public',
+                employee_code TEXT NOT NULL,
+                reminder_date DATE NOT NULL,
+                cadence TEXT NOT NULL CHECK (cadence IN ('daily_new', 'weekly_friday')),
+                sent_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(tenant_id, employee_code, reminder_date)
+            )
+        ''')
+
         # --- Per-Tenant Notification Settings Table ---
         cur.execute('''
             CREATE TABLE IF NOT EXISTS notification_settings (

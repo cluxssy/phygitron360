@@ -7,7 +7,11 @@ from backend.common.utils.excel_utils import generate_weekly_dashboard_excel
 
 from backend.core.notification_settings import EVENT_CATALOG_MAP
 from backend.core.email_service_extended import send_weekly_dashboard_email, SENT_MOCK_EMAILS
-from backend.core.scheduler_jobs import send_weekly_dashboard_for_tenant, run_weekly_attendance_dashboard
+from backend.core.scheduler_jobs import (
+    send_weekly_dashboard_for_tenant,
+    run_weekly_attendance_dashboard,
+    send_profile_completion_reminders_for_tenant,
+)
 from backend.modules.deploy.services.attendance_service import AttendanceService
 from backend.modules.deploy.services.notification_service import add_notification
 
@@ -216,6 +220,9 @@ def test_send_weekly_dashboard_for_tenant_deduplicates_and_respects_settings():
     # In-app: 1 admin + 1 immediate mgr (TL01) + 2 defaulters (EMP03, EMP04) + 2 upper mgrs (PM01, VP01) = 6
     assert res["in_app_sent"] == 6
     assert mock_notif.call_count == 6
+    assert len(res["dispatches"]) == 5
+    assert res["dispatches"][2]["to"] == ["charlie@acme.com", "dana@acme.com"]
+    assert res["dispatches"][2]["cc"] == ["tl1@acme.com"]
 
 
 def test_generate_weekly_dashboard_excel_has_sheets_and_charts():
@@ -366,3 +373,52 @@ def test_manager_with_zero_defaulters_but_pending_approvals_is_notified():
     assert mock_send.call_args_list[1].kwargs["dashboard_data"]["pending_ops"]["leave_requests"]["count"] == 1
     assert res["in_app_sent"] == 2
     assert mock_notif.call_count == 2
+
+
+def test_profile_completion_reminders_daily_for_5_days_and_friday_for_existing():
+    from zoneinfo import ZoneInfo
+
+    incomplete_emps = [
+        {"employee_code": "NEW01", "name": "New Hire", "email": "new@acme.com", "doj": "2026-12-06", "team": "Eng", "missing_fields": ["PAN Number"]},
+        {"employee_code": "OLD01", "name": "Existing Emp", "email": "old@acme.com", "doj": "2026-11-20", "team": "Ops", "missing_fields": ["CV / Resume"]},
+        {"employee_code": "FUT01", "name": "Future Joiner", "email": "fut@acme.com", "doj": "2026-12-15", "team": "Ops", "missing_fields": ["ID Proof"]},
+    ]
+
+    mock_emp_repo = MagicMock()
+    mock_emp_repo.get_incomplete_profile_employees.return_value = incomplete_emps
+    mock_att_repo = MagicMock()
+    mock_att_repo.get_company_name.return_value = "Acme Corp"
+    mock_conn = MagicMock()
+    mock_cur = MagicMock()
+    mock_conn.cursor.return_value = mock_cur
+    mock_cur.fetchone.return_value = None
+
+    cfg = {"email_enabled": True, "in_app_enabled": True}
+
+    # 1. Tuesday 2026-12-08 (days_since_doj: NEW01=2, OLD01=18, FUT01=-7)
+    tuesday_now = datetime(2026, 12, 8, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    with patch("backend.core.scheduler_jobs.get_tenant_notification_setting", return_value=cfg), \
+         patch("backend.modules.deploy.repositories.employee_repo.EmployeeRepository", return_value=mock_emp_repo), \
+         patch("backend.core.scheduler_jobs.AttendanceRepository", return_value=mock_att_repo), \
+         patch("backend.core.scheduler_jobs.get_db_connection", return_value=mock_conn), \
+         patch("backend.core.scheduler_jobs.send_profile_completion_reminder_email", return_value=True) as mock_send, \
+         patch("backend.core.scheduler_jobs.add_notification"):
+        res_tue = send_profile_completion_reminders_for_tenant("tenant_acme", now=tuesday_now)
+
+    assert res_tue["emails_sent"] == 1
+    assert mock_send.call_args.kwargs["to_email"] == "new@acme.com"
+    assert mock_send.call_args.kwargs["cadence"] == "daily_new"
+
+    # 2. Friday 2026-12-11 (days_since_doj: NEW01=5 -> still daily_new; OLD01=21 -> weekly_friday)
+    friday_now = datetime(2026, 12, 11, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    with patch("backend.core.scheduler_jobs.get_tenant_notification_setting", return_value=cfg), \
+         patch("backend.modules.deploy.repositories.employee_repo.EmployeeRepository", return_value=mock_emp_repo), \
+         patch("backend.core.scheduler_jobs.AttendanceRepository", return_value=mock_att_repo), \
+         patch("backend.core.scheduler_jobs.get_db_connection", return_value=mock_conn), \
+         patch("backend.core.scheduler_jobs.send_profile_completion_reminder_email", return_value=True) as mock_send, \
+         patch("backend.core.scheduler_jobs.add_notification"):
+        res_fri = send_profile_completion_reminders_for_tenant("tenant_acme", now=friday_now)
+
+    assert res_fri["emails_sent"] == 2
+    sent_map = {c.kwargs["to_email"]: c.kwargs["cadence"] for c in mock_send.call_args_list}
+    assert sent_map == {"new@acme.com": "daily_new", "old@acme.com": "weekly_friday"}

@@ -25,6 +25,7 @@ export default function NotificationSettingsPanel() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [triggeringWeekly, setTriggeringWeekly] = useState(false);
+  const [lastDispatchResult, setLastDispatchResult] = useState(null);
   const [customEmailDrafts, setCustomEmailDrafts] = useState({});
 
   useEffect(() => {
@@ -122,7 +123,8 @@ export default function NotificationSettingsPanel() {
     setTriggeringWeekly(true);
     try {
       const res = await api.post("/admin/notification-settings/weekly-dashboard/trigger");
-      const { emails_sent = 0, in_app_sent = 0, skipped } = res.data || {};
+      const { emails_sent = 0, in_app_sent = 0, skipped, dispatches = [] } = res.data || {};
+      setLastDispatchResult({ emails_sent, in_app_sent, skipped, dispatches });
       if (skipped) {
         toast("Weekly dashboard is currently disabled for both Email and In-App.");
       } else {
@@ -339,6 +341,44 @@ export default function NotificationSettingsPanel() {
                           <span className="text-[11px] font-semibold text-[#6b7280]">IST</span>
                         </div>
                       </>
+                    )}
+                  </div>
+                )}
+
+                {item.event_key === "weekly_attendance_dashboard" && lastDispatchResult && (
+                  <div className="mt-3 p-3.5 rounded-xl bg-[#f8fafc] border border-[#e2e8f0] space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-[#0f172a]">
+                        Dispatched Recipients ({lastDispatchResult.emails_sent} email(s), {lastDispatchResult.in_app_sent} in-app)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setLastDispatchResult(null)}
+                        className="text-[11px] font-semibold text-[#64748b] hover:text-[#0f172a] cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    {lastDispatchResult.dispatches?.length > 0 ? (
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                        {lastDispatchResult.dispatches.map((d, dIdx) => (
+                          <div key={dIdx} className="text-[11px] bg-white border border-[#e2e8f0] rounded-lg px-3 py-2 space-y-0.5">
+                            <div className="font-bold text-[#5b21b6]">
+                              {d.scope} &bull; {d.defaulters_count} defaulter(s)
+                            </div>
+                            <div className="text-[#334155]">
+                              <span className="font-semibold">To:</span> {(d.to || []).join(", ") || "—"}
+                            </div>
+                            {d.cc?.length > 0 && (
+                              <div className="text-[#475569]">
+                                <span className="font-semibold">CC:</span> {d.cc.join(", ")}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-xs text-[#64748b]">No emails were sent (Email channel disabled or no matching recipients).</div>
                     )}
                   </div>
                 )}
