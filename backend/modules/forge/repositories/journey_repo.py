@@ -295,7 +295,7 @@ class JourneyRepository:
                                 step_title = row["title"] if row else "Assessment"
                             cur.execute("""
                                 SELECT 1 FROM assessment_results
-                                WHERE assessment_id = %s AND user_id = %s AND (pass_status = TRUE OR score >= 50.0)
+                                WHERE assessment_id = %s AND user_id = %s AND pass_status = TRUE
                                 LIMIT 1
                             """, (s["reference_id"], user_id))
                             if cur.fetchone():

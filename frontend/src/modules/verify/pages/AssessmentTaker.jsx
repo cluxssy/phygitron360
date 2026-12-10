@@ -4,7 +4,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkBreaks from 'remark-breaks';
 import {
   Camera, Shield, AlertTriangle, CheckCircle, Clock, Play,
-  ChevronRight, ChevronLeft, Send, Loader2
+  ChevronRight, ChevronLeft, Send, Loader2, Upload, FileText, Terminal, X
 } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import HorizontalLoader from '../../../core/components/HorizontalLoader';
@@ -31,6 +31,13 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
 
   const [assessment, setAssessment] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [codeRunResults, setCodeRunResults] = useState({});
+  const [runningCodeId, setRunningCodeId] = useState(null);
+  const [uploadingFiles, setUploadingFiles] = useState({});
+  const [adaptiveDone, setAdaptiveDone] = useState(false);
+  const [adaptiveDifficulty, setAdaptiveDifficulty] = useState('medium');
+  const [loadingNextAdaptive, setLoadingNextAdaptive] = useState(false);
 
   // States
   const [step, setStep] = useState('setup'); // setup, taking, finished
@@ -59,6 +66,8 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
   // Resume state
   const [sessionAlreadyStarted, setSessionAlreadyStarted] = useState(false);
   const [hasStarted, setHasStarted] = useState(false);
+  const resumedTimerRef = useRef(false);
+  const draftKey = asmId ? `verify_draft_${asmId}` : null;
 
   // Proctoring config — derived from assignment's saved config (strictness + toggles)
   const [savedProctoringConfig, setSavedProctoringConfig] = useState(null);
@@ -98,12 +107,35 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
   useEffect(() => {
     if (!asmId) return;
     setLoading(true);
-    fetch(`/api/verify/builder/assessments/${asmId}`)
-      .then(r => r.json())
-      .then(d => {
-        if (d.success) {
+    setLoadError('');
+    fetch(`/api/verify/builder/assessments/${asmId}`, { credentials: 'include' })
+      .then(async r => {
+        const d = await r.json().catch(() => ({}));
+        return { ok: r.ok, d };
+      })
+      .then(({ ok, d }) => {
+        if (ok && d.success) {
           const data = d.data;
           setAssessment(data);
+
+          // Restore unsaved draft answers / section progress from sessionStorage
+          if (draftKey) {
+            try {
+              const savedDraft = sessionStorage.getItem(draftKey);
+              if (savedDraft) {
+                const parsed = JSON.parse(savedDraft);
+                if (parsed?.answers && typeof parsed.answers === 'object') {
+                  setAnswers(parsed.answers);
+                }
+                if (Array.isArray(parsed?.completedSectionIds)) {
+                  setCompletedSectionIds(parsed.completedSectionIds);
+                }
+                if (typeof parsed?.activeSectionIdx === 'number' && parsed.activeSectionIdx >= 0) {
+                  setActiveSectionIdx(parsed.activeSectionIdx);
+                }
+              }
+            } catch (_) {}
+          }
 
           // Restore saved proctoring config (strictness + feature toggles)
           if (data.proctoring_config) setSavedProctoringConfig(data.proctoring_config);
@@ -118,12 +150,19 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
           if (data.session_already_started) {
             setSessionAlreadyStarted(true);
             if (data.time_remaining_seconds !== null && data.time_remaining_seconds !== undefined) {
+              resumedTimerRef.current = true;
               setSectionTimeLeft(data.time_remaining_seconds);
             }
           }
         } else {
-          toast.error('Failed to load assessment');
+          const msg = d.detail || d.message || 'Failed to load assessment';
+          setLoadError(msg);
+          toast.error(msg);
         }
+      })
+      .catch(() => {
+        setLoadError('Failed to load assessment');
+        toast.error('Failed to load assessment');
       })
       .finally(() => setLoading(false));
 
@@ -132,6 +171,17 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
       if (audioCtxRef.current) audioCtxRef.current.close().catch(() => {});
     };
   }, [asmId]);
+
+  useEffect(() => {
+    if (!draftKey || step === 'finished' || !assessment) return;
+    try {
+      sessionStorage.setItem(draftKey, JSON.stringify({
+        answers,
+        activeSectionIdx,
+        completedSectionIds,
+      }));
+    } catch (_) {}
+  }, [draftKey, answers, activeSectionIdx, completedSectionIds, step, assessment]);
 
   
   const [webGlSupported, setWebGlSupported] = useState(null); // null = checking
@@ -194,9 +244,13 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
   const activeSectionQuestions = activeSection?.questions || [];
   const currentQuestion = activeSectionQuestions[currentQIndexInSection] || activeSectionQuestions[0];
 
-  // Initialize/reset section timer when section changes or test starts
+  // Initialize/reset section timer when section changes or test starts (preserve server-authoritative resume timer)
   useEffect(() => {
     if (!hasStarted || !activeSection) return;
+    if (resumedTimerRef.current) {
+      resumedTimerRef.current = false;
+      return;
+    }
     const mins = activeSection.time_limit_minutes || assessment?.time_limit_minutes || 30;
     setSectionTimeLeft(mins * 60);
   }, [activeSectionIdx, hasStarted]);
@@ -241,7 +295,12 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
     toast.success(`Section ${activeSection.title} completed! Started ${nextSec?.title || 'next section'}.`);
   };
 
+  const MAX_SCREENSHOTS = 15;
+  const MAX_AUDIO_CLIPS = 5;
+
   const captureScreenshot = useCallback((label = 'Snapshot') => {
+    const screenshotCount = pgEvents.current.filter(e => e.type === 'screenshot').length;
+    if (screenshotCount >= MAX_SCREENSHOTS) return;
     if (videoRef.current && canvasRef.current) {
       const vid = videoRef.current;
       const can = canvasRef.current;
@@ -251,7 +310,12 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
         const ctx = can.getContext('2d', { willReadFrequently: true });
         ctx.drawImage(vid, 0, 0, can.width, can.height);
         const dataUrl = can.toDataURL('image/jpeg', 0.5);
-        const evt = { type: 'screenshot', details: dataUrl, timestamp: new Date().toISOString() };
+        const ts = new Date().toISOString();
+        const evt = {
+          type: 'screenshot',
+          details: { image: dataUrl, label, timestamp: ts },
+          timestamp: ts
+        };
         pgEvents.current.push(evt);
         setProctoringEvents(prev => [...prev, evt]);
       }
@@ -277,12 +341,18 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
     setStrikeCount(strikes.current);
     captureScreenshot(`Cheat: ${actionName}`);
 
-    const evt = { type: eventType, timestamp: new Date().toISOString(), details: actionName };
+    const ts = new Date().toISOString();
+    const evt = {
+      type: eventType,
+      timestamp: ts,
+      details: { violation: actionName, timestamp: ts }
+    };
     pgEvents.current.push(evt);
     setProctoringEvents(prev => [...prev, evt]);
 
-    // Capture audio snippet for audio-related violations
-    if (streamRef.current && (actionName.includes('Audio') || actionName.includes('Speaking') || actionName.includes('Voice') || actionName.includes('Murmur'))) {
+    // Capture audio snippet for audio-related violations (capped to prevent oversized payloads)
+    const audioClipCount = pgEvents.current.filter(e => e.type === 'audio_snippet').length;
+    if (audioClipCount < MAX_AUDIO_CLIPS && streamRef.current && (actionName.includes('Audio') || actionName.includes('Speaking') || actionName.includes('Voice') || actionName.includes('Murmur'))) {
       try {
         const recorder = new MediaRecorder(streamRef.current);
         const chunks = [];
@@ -292,11 +362,16 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
           const reader = new FileReader();
           reader.readAsDataURL(blob);
           reader.onloadend = () => {
-            pgEvents.current.push({ type: 'audio_snippet', details: reader.result, timestamp: new Date().toISOString() });
+            const clipTs = new Date().toISOString();
+            pgEvents.current.push({
+              type: 'audio_snippet',
+              details: { audio: reader.result, violation: actionName, timestamp: clipTs },
+              timestamp: clipTs
+            });
           };
         };
         recorder.start();
-        setTimeout(() => recorder.stop(), 3000);
+        setTimeout(() => { if (recorder.state !== 'inactive') recorder.stop(); }, 3000);
       } catch (e) { console.error('Snippet capture failed:', e); }
     }
 
@@ -658,13 +733,14 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
     // MediaPipe provides blendshape-based gaze + 3D matrix head-pose (most accurate).
     // FaceDetector (browser built-in) used as fallback if MediaPipe init fails
     // (e.g. model download failure).
+    let mpCanvas = null;
     (async () => {
       if (!faceLandmarkerReadyRef.current) {
         try {
           const vision = await FilesetResolver.forVisionTasks('/mediapipe-wasm');
           // Provide a DOM canvas so emscripten can bind its WebGL context to it.
           // Without this, emscripten tries to create its own OffscreenCanvas and fails.
-          const mpCanvas = document.createElement('canvas');
+          mpCanvas = document.createElement('canvas');
           mpCanvas.width = 1; mpCanvas.height = 1;
           mpCanvas.style.position = 'fixed';
           mpCanvas.style.top = '-9999px';
@@ -709,6 +785,9 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
       if (rafId) cancelAnimationFrame(rafId);
       clearInterval(audioInterval);
       clearInterval(trackHealthInterval);
+      if (mpCanvas && mpCanvas.parentNode) {
+        mpCanvas.parentNode.removeChild(mpCanvas);
+      }
       if (speechRecognitionRef.current) {
         speechRecognitionRef.current.onend = null;
         try { speechRecognitionRef.current.abort(); } catch (_) {}
@@ -727,14 +806,19 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
   const requestCamera = async () => {
     try {
       setCameraError('');
-      const str = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      const constraints = { video: cameraRequired, audio: micRequired };
+      if (!constraints.video && !constraints.audio) return;
+      const str = await navigator.mediaDevices.getUserMedia(constraints);
       setStream(str);
       streamRef.current = str;
       if (videoRef.current) {
         videoRef.current.srcObject = str;
       }
     } catch (e) {
-      setCameraError('Camera and Microphone access denied or unavailable. This assessment requires both to proceed.');
+      const needed = cameraRequired && micRequired
+        ? 'Camera and Microphone'
+        : (cameraRequired ? 'Camera' : 'Microphone');
+      setCameraError(`${needed} access denied or unavailable. This assessment requires ${needed.toLowerCase()} permission to proceed.`);
     }
   };
 
@@ -786,6 +870,9 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
           setStrikeCount(d.data.strike_count);
         }
         if (d.data.time_remaining_seconds !== null && d.data.time_remaining_seconds !== undefined) {
+          if (sessionAlreadyStarted || d.data.session_already_started || resolvedSections.length <= 1) {
+            resumedTimerRef.current = true;
+          }
           setSectionTimeLeft(d.data.time_remaining_seconds);
         }
         if (d.data.proctoring_config) setSavedProctoringConfig(d.data.proctoring_config);
@@ -817,46 +904,167 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
     }
   };
 
-  // ── Validation for submission ──
+  const handleRunCode = async (q) => {
+    const code = answers[q.id] !== undefined ? answers[q.id] : (q.starter_code || '');
+    if (!String(code || '').trim()) {
+      toast.error('Please write some code before running sample tests');
+      return;
+    }
+    setRunningCodeId(q.id);
+    try {
+      const r = await fetch('/api/verify/sandbox/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          assessment_id: parseInt(asmId, 10),
+          question_id: q.id,
+          language: q.programming_language || 'python',
+          code,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.success) {
+        setCodeRunResults(prev => ({ ...prev, [q.id]: d.data }));
+        const tr = d.data?.test_results;
+        if (Array.isArray(tr) && tr.length > 0) {
+          const passed = tr.filter(t => t.passed).length;
+          if (passed === tr.length) {
+            toast.success(`${passed} / ${tr.length} sample test case(s) passed!`);
+          } else {
+            toast.error(`${passed} / ${tr.length} sample test case(s) passed`);
+          }
+        } else if (d.data?.stderr) {
+          toast.error('Execution error — see output below');
+        } else {
+          toast.success('Code executed cleanly');
+        }
+      } else {
+        const msg = d.detail || d.message || 'Code execution failed';
+        setCodeRunResults(prev => ({ ...prev, [q.id]: { error: msg } }));
+        toast.error(msg);
+      }
+    } catch (_) {
+      toast.error('Failed to execute code');
+    } finally {
+      setRunningCodeId(null);
+    }
+  };
+
+  const handleFileUpload = async (qId, file) => {
+    if (!file) return;
+    const allowedExts = ['.pdf', '.jpg', '.jpeg', '.png', '.webp', '.doc', '.docx', '.txt', '.zip'];
+    const lowerName = (file.name || '').toLowerCase();
+    if (!allowedExts.some(ext => lowerName.endsWith(ext))) {
+      toast.error('Unsupported file type. Allowed: PDF, JPG, PNG, WebP, DOC, DOCX, TXT, ZIP.');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toast.error('File exceeds 10MB size limit');
+      return;
+    }
+    setUploadingFiles(prev => ({ ...prev, [qId]: true }));
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const r = await fetch('/api/verify/submissions/upload-file', {
+        method: 'POST',
+        credentials: 'include',
+        body: fd,
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.success && d.data) {
+        setAnswers(prev => ({
+          ...prev,
+          [qId]: { file_url: d.data.file_url, filename: d.data.filename || file.name },
+        }));
+        setErrors(prev => {
+          const next = { ...prev };
+          delete next[qId];
+          return next;
+        });
+        toast.success('File uploaded');
+      } else {
+        toast.error(d.detail || d.message || 'File upload failed');
+      }
+    } catch (_) {
+      toast.error('File upload failed');
+    } finally {
+      setUploadingFiles(prev => ({ ...prev, [qId]: false }));
+    }
+  };
+
+  const handleNextAdaptiveQuestion = async () => {
+    if (!currentQuestion) return;
+    setLoadingNextAdaptive(true);
+    try {
+      const currentPool = assessment?.questions || [];
+      const answeredIds = currentPool.map(item => item.id).filter(Boolean);
+      const r = await fetch(`/api/verify/assignments/${asmId}/next-adaptive-question`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          answered_ids: answeredIds,
+          last_question_id: currentQuestion.id,
+          last_answer: answers[currentQuestion.id] ?? null,
+          current_difficulty: adaptiveDifficulty,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.success && d.data) {
+        if (d.data.next_difficulty) setAdaptiveDifficulty(d.data.next_difficulty);
+        if (d.data.done || !d.data.question) {
+          setAdaptiveDone(true);
+        } else {
+          setAssessment(prev => ({
+            ...prev,
+            questions: [...(prev?.questions || []), d.data.question],
+          }));
+          setCurrentQIndexInSection(currentPool.length);
+        }
+      } else {
+        toast.error(d.detail || 'Could not load next adaptive question');
+      }
+    } catch (_) {
+      toast.error('Failed to load next adaptive question');
+    } finally {
+      setLoadingNextAdaptive(false);
+    }
+  };
+
+  // ── Validation for submission (returns error map directly to avoid stale state reads) ──
   const validateAnswers = () => {
     const newErrors = {};
-    if (!assessment || !assessment.questions) return true;
+    if (!assessment || !assessment.questions) return newErrors;
     assessment.questions.forEach((q, index) => {
       const answer = answers[q.id];
       if (answer && (typeof answer === 'string' && !answer.trim())) {
         newErrors[q.id] = `Question ${index + 1} requires an answer`;
       }
-      if (q.question_type === 'file_upload') {
-        if (answer instanceof File) {
-          const allowedTypes = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
-          const maxSize = 10 * 1024 * 1024;
-          if (!allowedTypes.includes(answer.type)) {
-            newErrors[q.id] = `File type not allowed for Question ${index + 1}. Please upload PDF, JPEG, PNG, WebP, DOC, or DOCX.`;
-          }
-          if (answer.size > maxSize) {
-            newErrors[q.id] = `File size exceeds 10MB limit for Question ${index + 1}`;
-          }
-        }
+      if (q.question_type === 'file_upload' && uploadingFiles[q.id]) {
+        newErrors[q.id] = `Please wait for Question ${index + 1} file upload to finish`;
       }
     });
     setErrors(newErrors);
-    return Object.keys(newErrors).length === 0;
+    return newErrors;
   };
 
   const handleSubmit = async (autoSubmit = false) => {
     if (!autoSubmit && !window.confirm('Are you sure you want to submit?')) return;
     
     // ── Run validation before submit ──
-    if (!autoSubmit && !validateAnswers()) {
-      const firstError = Object.keys(errors)[0];
+    if (!autoSubmit) {
+      const validationErrors = validateAnswers();
+      const firstError = Object.keys(validationErrors)[0];
       if (firstError) {
-        toast.error(errors[firstError]);
-        const qIdxInActive = activeSectionQuestions.findIndex(q => q.id === firstError);
+        toast.error(validationErrors[firstError]);
+        const qIdxInActive = activeSectionQuestions.findIndex(q => String(q.id) === String(firstError));
         if (qIdxInActive !== -1) {
           setCurrentQIndexInSection(qIdxInActive);
         }
+        return;
       }
-      return;
     }
     
     setIsSubmitting(true);
@@ -871,6 +1079,7 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
       const r = await fetch('/api/verify/submissions/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           assessment_id: parseInt(asmId),
           answers,
@@ -882,7 +1091,10 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
       const d = await r.json();
       if (r.ok && d.success) {
         toast.success('Assessment submitted successfully!');
-        setStep('finished');
+        try { if (draftKey) sessionStorage.removeItem(draftKey); } catch (_) {}
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        }
         if (assessment.show_result_immediately) {
           navigate(`/verify?tab=result&result_id=${d.data.result_id}`);
         } else {
@@ -914,7 +1126,21 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
   };
 
   if (loading) return <HorizontalLoader label="Loading assessment..." />;
-  if (!assessment) return <div className="p-10 text-center text-gray-400">Assessment not found</div>;
+  if (!assessment) {
+    return (
+      <div className="p-10 text-center space-y-3">
+        <AlertTriangle size={32} className="text-amber-500 mx-auto" />
+        <p className="text-gray-700 font-semibold">{loadError || 'Assessment not found'}</p>
+        <button
+          type="button"
+          onClick={() => navigate('/verify?tab=candidate')}
+          className="px-4 py-2 rounded-xl bg-gray-100 text-gray-700 text-xs font-medium hover:bg-gray-200 transition"
+        >
+          Back to My Assessments
+        </button>
+      </div>
+    );
+  }
 
   if (step === 'setup') {
     return (
@@ -936,23 +1162,37 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
             )}
           </div>
           
-          {cameraRequired ? (
+          { (cameraRequired || micRequired) ? (
             <>
-              <div className="bg-gray-50 border border-gray-200 rounded-xl aspect-video relative overflow-hidden flex items-center justify-center">
-                {stream ? (
-                  <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover transform scale-x-[-1]" />
-                ) : (
-                  <div className="text-center">
-                    <Camera size={32} className="text-gray-300 mx-auto mb-3" />
-                    <p className="text-xs font-medium text-gray-400">Camera Preview</p>
+              {cameraRequired ? (
+                <div className="bg-gray-50 border border-gray-200 rounded-xl aspect-video relative overflow-hidden flex items-center justify-center">
+                  {stream ? (
+                    <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover transform scale-x-[-1]" />
+                  ) : (
+                    <div className="text-center">
+                      <Camera size={32} className="text-gray-300 mx-auto mb-3" />
+                      <p className="text-xs font-medium text-gray-400">Camera Preview</p>
+                    </div>
+                  )}
+                  {!stream && (
+                    <button type="button" onClick={requestCamera} className="absolute bottom-6 px-6 py-3 rounded-xl bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors text-xs font-medium">
+                      {micRequired ? 'Enable Camera & Microphone' : 'Enable Camera'}
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="bg-gray-50 border border-gray-200 rounded-xl p-6 flex items-center justify-between">
+                  <div className="text-xs text-gray-600">
+                    <p className="font-semibold text-gray-800">Microphone Permission Required</p>
+                    <p className="text-gray-500 mt-0.5">{stream ? 'Microphone active and ready.' : 'Audio monitoring is enabled for this assessment.'}</p>
                   </div>
-                )}
-                {!stream && (
-                  <button onClick={requestCamera} className="absolute bottom-6 px-6 py-3 rounded-xl bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors text-xs font-medium">
-                    Enable Camera
-                  </button>
-                )}
-              </div>
+                  {!stream && (
+                    <button type="button" onClick={requestCamera} className="px-4 py-2 rounded-xl bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100 transition-colors text-xs font-semibold">
+                      Enable Microphone
+                    </button>
+                  )}
+                </div>
+              )}
               
               {cameraError && (
                 <div className="p-4 bg-rose-50 border border-rose-200 rounded-xl flex gap-3 text-rose-600">
@@ -1037,7 +1277,7 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
 
           <button 
             onClick={startAssessment}
-            disabled={cameraRequired && !stream} 
+            disabled={(cameraRequired || micRequired) && !stream} 
             className="w-full py-4 rounded-xl bg-purple-600 text-white text-sm font-semibold hover:bg-purple-700 transition-colors shadow-sm disabled:opacity-50 disabled:hover:bg-purple-600"
           >
             Start Assessment
@@ -1174,8 +1414,12 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
             <div className="grid grid-cols-4 gap-2">
               {activeSectionQuestions.map((sq, i) => {
                 const hasError = errors[sq.id];
-                const isAnswered = answers[sq.id] && 
-                  (typeof answers[sq.id] === 'string' ? answers[sq.id].trim() : true);
+                const rawAns = answers[sq.id];
+                const isAnswered = Array.isArray(rawAns)
+                  ? rawAns.length > 0
+                  : (rawAns && typeof rawAns === 'object')
+                    ? Boolean(rawAns.file_url)
+                    : Boolean(typeof rawAns === 'string' ? rawAns.trim() : rawAns);
                 
                 return (
                   <button
@@ -1314,38 +1558,238 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
               />
             )}
 
-            {/* Coding Challenge Input */}
-            {q.question_type === 'coding' && (
-              <div className="flex flex-col h-[500px] border border-gray-200 rounded-xl overflow-hidden bg-gray-50">
-                <div className="bg-gray-100 px-4 py-2 flex justify-between items-center border-b border-gray-200">
-                  <span className="text-xs font-semibold text-purple-600">{q.programming_language || 'javascript'}</span>
-                </div>
-                <div className={`flex-1 ${errors[q.id] ? 'border-2 border-red-400' : ''}`}>
-                  <Editor
-                    height="100%"
-                    language={(q.programming_language || 'javascript').toLowerCase()}
-                    theme="vs-dark"
-                    value={answers[q.id] !== undefined ? answers[q.id] : (q.starter_code || '')}
-                    onChange={(val) => {
-                      setAnswers(prev => ({ ...prev, [q.id]: val }));
-                      if (errors[q.id]) {
-                        setErrors(prev => {
+            {/* Fill-in-the-Blank Input */}
+            {q.question_type === 'fill_in' && (
+              <div className="space-y-2">
+                <input
+                  type="text"
+                  value={answers[q.id] || ''}
+                  onChange={e => {
+                    const val = e.target.value;
+                    setAnswers(prev => ({ ...prev, [q.id]: val }));
+                    if (errors[q.id]) {
+                      setErrors(prev => {
+                        const next = { ...prev };
+                        delete next[q.id];
+                        return next;
+                      });
+                    }
+                  }}
+                  placeholder="Type your exact answer..."
+                  className={`w-full bg-gray-50 border ${errors[q.id] ? 'border-red-400' : 'border-gray-200'} rounded-xl px-5 py-4 text-sm text-gray-900 outline-none focus:border-purple-400 focus:ring-2 focus:ring-purple-100 transition-all`}
+                />
+                <p className="text-xs text-gray-400">For multiple blanks in one question, separate answers using <code className="bg-gray-100 px-1.5 py-0.5 rounded text-gray-600">|||</code>.</p>
+              </div>
+            )}
+
+            {/* File Upload Answer Input */}
+            {q.question_type === 'file_upload' && (() => {
+              const uploaded = answers[q.id];
+              const isUploading = !!uploadingFiles[q.id];
+              return (
+                <div className={`border-2 border-dashed rounded-xl p-6 transition-colors ${errors[q.id] ? 'border-red-300 bg-red-50/30' : 'border-gray-200 bg-gray-50'}`}>
+                  {uploaded && uploaded.file_url ? (
+                    <div className="flex items-center justify-between gap-4 bg-white border border-emerald-200 rounded-xl p-4">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="p-2.5 rounded-lg bg-emerald-50 text-emerald-600 shrink-0">
+                          <FileText size={20} />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-gray-800 truncate">{uploaded.filename || 'Uploaded file'}</p>
+                          <a
+                            href={uploaded.file_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-xs text-purple-600 hover:underline font-medium"
+                          >
+                            Preview uploaded file
+                          </a>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAnswers(prev => {
                           const next = { ...prev };
                           delete next[q.id];
                           return next;
-                        });
-                      }
-                    }}
-                    options={{
-                      minimap: { enabled: false },
-                      fontSize: 14,
-                      scrollBeyondLastLine: false,
-                      padding: { top: 16 }
-                    }}
-                  />
+                        })}
+                        className="p-2 text-gray-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition-colors"
+                        title="Remove file"
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                  ) : (
+                    <label className="flex flex-col items-center justify-center gap-2 cursor-pointer py-4">
+                      {isUploading ? (
+                        <Loader2 size={28} className="text-purple-600 animate-spin" />
+                      ) : (
+                        <Upload size={28} className="text-purple-500" />
+                      )}
+                      <span className="text-sm font-semibold text-gray-700">
+                        {isUploading ? 'Uploading file...' : 'Click to upload your answer file'}
+                      </span>
+                      <span className="text-xs text-gray-400">
+                        Allowed: PDF, JPG, PNG, WebP, DOC, DOCX, TXT, ZIP (max 10 MB)
+                      </span>
+                      <input
+                        type="file"
+                        className="hidden"
+                        disabled={isUploading}
+                        accept=".pdf,.jpg,.jpeg,.png,.webp,.doc,.docx,.txt,.zip"
+                        onChange={e => {
+                          const f = e.target.files?.[0];
+                          if (f) handleFileUpload(q.id, f);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
+
+            {/* Coding Challenge Input */}
+            {q.question_type === 'coding' && (() => {
+              const runData = codeRunResults[q.id];
+              const isRunning = runningCodeId === q.id;
+              const sampleTests = Array.isArray(q.test_cases) ? q.test_cases : [];
+              const hiddenCount = Number(q.hidden_test_count || 0);
+              const resultsArr = Array.isArray(runData?.test_results) ? runData.test_results : [];
+              const passedCount = resultsArr.filter(t => t.passed).length;
+              return (
+                <div className="space-y-4">
+                  {/* Visible Sample Test Cases Preview */}
+                  {(sampleTests.length > 0 || hiddenCount > 0) && (
+                    <div className="border border-gray-200 rounded-xl bg-gray-50 p-4 space-y-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-gray-700 uppercase tracking-wider text-[11px]">
+                          Sample Test Cases ({sampleTests.length})
+                        </span>
+                        {hiddenCount > 0 && (
+                          <span className="text-[11px] font-medium text-purple-600 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-full">
+                            +{hiddenCount} hidden test{hiddenCount !== 1 ? 's' : ''} run on submit
+                          </span>
+                        )}
+                      </div>
+                      {sampleTests.length > 0 ? (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          {sampleTests.map((tc, sIdx) => (
+                            <div key={sIdx} className="bg-white border border-gray-200 rounded-lg p-3 font-mono text-[11px] space-y-1">
+                              <p className="font-sans font-bold text-gray-500 text-[10px] uppercase">Sample #{sIdx + 1}</p>
+                              <div><span className="text-gray-400">Input: </span><span className="text-gray-800 whitespace-pre-wrap">{String(tc.input ?? '')}</span></div>
+                              <div><span className="text-gray-400">Expected Output: </span><span className="text-emerald-700 whitespace-pre-wrap">{String(tc.expected_output ?? '')}</span></div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-gray-500 italic">This challenge uses hidden grading test cases evaluated upon final submission.</p>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="flex flex-col h-[460px] border border-gray-200 rounded-xl overflow-hidden bg-gray-50">
+                    <div className="bg-gray-100 px-4 py-2 flex justify-between items-center border-b border-gray-200">
+                      <span className="text-xs font-semibold text-purple-600 uppercase">{q.programming_language || 'python'}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleRunCode(q)}
+                        disabled={isRunning}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition-colors disabled:opacity-50"
+                      >
+                        {isRunning ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
+                        {isRunning ? 'Running...' : 'Run Sample Tests'}
+                      </button>
+                    </div>
+                    <div className={`flex-1 ${errors[q.id] ? 'border-2 border-red-400' : ''}`}>
+                      <Editor
+                        height="100%"
+                        language={(q.programming_language || 'python').toLowerCase()}
+                        theme="vs-dark"
+                        value={answers[q.id] !== undefined ? answers[q.id] : (q.starter_code || '')}
+                        onChange={(val) => {
+                          setAnswers(prev => ({ ...prev, [q.id]: val }));
+                          if (errors[q.id]) {
+                            setErrors(prev => {
+                              const next = { ...prev };
+                              delete next[q.id];
+                              return next;
+                            });
+                          }
+                        }}
+                        options={{
+                          minimap: { enabled: false },
+                          fontSize: 14,
+                          scrollBeyondLastLine: false,
+                          padding: { top: 16 }
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {runData && (
+                    <div className="border border-gray-200 rounded-xl bg-gray-50 p-4 space-y-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-gray-700 flex items-center gap-1.5">
+                          <Terminal size={14} className="text-purple-600" /> Sample Execution Result
+                        </span>
+                        {resultsArr.length > 0 && (
+                          <span className={`px-2.5 py-0.5 rounded-full font-bold text-[11px] ${
+                            passedCount === resultsArr.length
+                              ? 'bg-emerald-100 text-emerald-700'
+                              : 'bg-rose-100 text-rose-700'
+                          }`}>
+                            {passedCount} / {resultsArr.length} Passed
+                          </span>
+                        )}
+                      </div>
+                      {runData.error && (
+                        <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 font-mono whitespace-pre-wrap">
+                          {runData.error}
+                        </div>
+                      )}
+                      {resultsArr.length > 0 && (
+                        <div className="space-y-2">
+                          {resultsArr.map((tc, idx) => (
+                            <div key={idx} className={`p-3 rounded-lg border ${tc.passed ? 'bg-emerald-50/70 border-emerald-200' : 'bg-rose-50/70 border-rose-200'}`}>
+                              <div className="flex items-center justify-between font-bold mb-1">
+                                <span className={tc.passed ? 'text-emerald-700' : 'text-rose-700'}>
+                                  Sample Case #{idx + 1}: {tc.passed ? 'PASSED' : 'FAILED'}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 font-mono text-[11px] text-gray-700">
+                                <div><span className="text-gray-400">Input:</span> {String(tc.input ?? '')}</div>
+                                <div><span className="text-gray-400">Expected:</span> {String(tc.expected ?? '')}</div>
+                                <div><span className="text-gray-400">Actual:</span> {String(tc.actual ?? '')}</div>
+                              </div>
+                              {(tc.error || tc.stderr) && (
+                                <pre className="mt-1.5 text-[11px] text-rose-600 whitespace-pre-wrap">{tc.error || tc.stderr}</pre>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {resultsArr.length === 0 && !runData.error && (
+                        <div className="font-mono space-y-1.5">
+                          <div className="flex items-center gap-2 text-[11px] font-sans text-gray-600">
+                            <span>Exit code: <strong>{runData.exit_code ?? 0}</strong></span>
+                            {runData.has_sample_tests === false && (
+                              <span className="text-gray-400">• No visible sample test cases configured for this question.</span>
+                            )}
+                          </div>
+                          {runData.stdout ? (
+                            <pre className="p-2.5 bg-white border border-gray-200 rounded-lg text-gray-800 whitespace-pre-wrap">{runData.stdout}</pre>
+                          ) : (
+                            !runData.stderr && <p className="p-2.5 bg-white border border-gray-200 rounded-lg text-gray-400 italic font-sans">Program exited with no console output.</p>
+                          )}
+                          {runData.stderr && <pre className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 whitespace-pre-wrap">{runData.stderr}</pre>}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
             
             {/* Bottom Navigation */}
             <div className="mt-8 pt-6 border-t border-gray-200 flex justify-between items-center">
@@ -1357,7 +1801,16 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
                 <ChevronLeft size={16} /> Previous
               </button>
               
-              {currentQIndexInSection < activeSectionQuestions.length - 1 ? (
+              {assessment?.is_adaptive && !adaptiveDone && currentQIndexInSection >= activeSectionQuestions.length - 1 ? (
+                <button
+                  type="button"
+                  disabled={loadingNextAdaptive}
+                  onClick={handleNextAdaptiveQuestion}
+                  className="px-6 py-3 rounded-xl bg-purple-600 text-white text-sm font-semibold hover:bg-purple-700 transition-colors flex items-center gap-2 shadow-sm disabled:opacity-50"
+                >
+                  {loadingNextAdaptive ? <Loader2 size={16} className="animate-spin" /> : <>Next Adaptive Question <ChevronRight size={16} /></>}
+                </button>
+              ) : currentQIndexInSection < activeSectionQuestions.length - 1 ? (
                 <button
                   onClick={() => setCurrentQIndexInSection(q => q + 1)}
                   className="px-6 py-3 rounded-xl bg-purple-600 text-white text-sm font-semibold hover:bg-purple-700 transition-colors flex items-center gap-2 shadow-sm"

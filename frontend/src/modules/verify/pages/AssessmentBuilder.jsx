@@ -16,11 +16,27 @@ import {
 } from '../../../core/utils/validators';
 import useEscapeClose from '../../../core/hooks/useEscapeClose';
 import useOverlayClose from '../../../core/hooks/useOverlayClose';
+import { parseMcqMultiAnswer } from '../utils/resultHelpers';
+
+const FRAMEWORK_CODING_KEYWORDS = [
+  'fastapi', 'django', 'flask', 'express', 'react', 'angular', 'vue',
+  'middleware', 'startup event', 'websocket', 'http endpoint', 'rest api',
+  'sqlalchemy', 'dockerfile', 'kubernetes',
+];
+
+const isFrameworkCodingQuestion = (q) => {
+  if (q?.question_type !== 'coding') return false;
+  const validTests = (q.test_cases || []).filter(tc => String(tc.expected_output ?? '').trim());
+  if (validTests.length > 0) return false;
+  const haystack = `${q.question_text || ''} ${q.starter_code || ''}`.toLowerCase();
+  return FRAMEWORK_CODING_KEYWORDS.some(kw => haystack.includes(kw));
+};
 
 const QUESTION_TYPES = [
   { id: 'mcq', label: 'Multiple Choice (Single)' },
   { id: 'mcq_multi', label: 'Multiple Choice (Multiple Correct)' },
   { id: 'written', label: 'Written Answer' },
+  { id: 'fill_in', label: 'Fill in the Blank' },
   { id: 'coding', label: 'Coding Challenge' },
   { id: 'file_upload', label: 'File Upload' },
 ];
@@ -68,6 +84,15 @@ export default function AssessmentBuilder() {
   const [passScore, setPassScore] = useState(70);
   const [shuffleQuestions, setShuffleQuestions] = useState(false);
   const [showResultImmediately, setShowResultImmediately] = useState(true);
+  const [isAdaptive, setIsAdaptive] = useState(false);
+
+  // AI Blueprint Generator modal
+  const [showBlueprintModal, setShowBlueprintModal] = useState(false);
+  const [bpTopic, setBpTopic] = useState('');
+  const [bpSkills, setBpSkills] = useState('');
+  const [bpCount, setBpCount] = useState(8);
+  const [bpDifficulty, setBpDifficulty] = useState('medium');
+  const [generatingBlueprint, setGeneratingBlueprint] = useState(false);
 
   // Sections
   const [sections, setSections] = useState([]);
@@ -116,7 +141,7 @@ export default function AssessmentBuilder() {
   useEffect(() => {
     if (asmId) {
       setLoading(true);
-      fetch(`/api/verify/builder/assessments/${asmId}`)
+      fetch(`/api/verify/builder/assessments/${asmId}`, { credentials: 'include' })
         .then(r => r.json())
         .then(d => {
           if (d.success) {
@@ -128,7 +153,13 @@ export default function AssessmentBuilder() {
             setPassScore(asm.pass_score);
             setShuffleQuestions(asm.shuffle_questions);
             setShowResultImmediately(asm.show_result_immediately);
-            setQuestions(asm.questions || []);
+            setIsAdaptive(Boolean(asm.is_adaptive));
+            setQuestions((asm.questions || []).map(q => ({
+              ...q,
+              correct_answer: q.question_type === 'mcq_multi'
+                ? JSON.stringify(parseMcqMultiAnswer(q.correct_answer))
+                : q.correct_answer,
+            })));
             setSections(Array.isArray(asm.sections) ? asm.sections : []);
           }
         })
@@ -238,6 +269,7 @@ export default function AssessmentBuilder() {
     try {
       const r = await fetch('/api/verify/builder/import-url', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: importUrl })
       });
@@ -270,6 +302,7 @@ export default function AssessmentBuilder() {
       pass_score: passScore !== '' && passScore !== null && !isNaN(Number(passScore)) ? Number(passScore) : 70.0,
       shuffle_questions: Boolean(shuffleQuestions),
       show_result_immediately: Boolean(showResultImmediately),
+      is_adaptive: Boolean(isAdaptive),
       sections: sections.map(s => ({
         id: String(s.id),
         title: String(s.title || '').trim(),
@@ -327,6 +360,7 @@ export default function AssessmentBuilder() {
       if (asmId) {
         r = await fetch(`/api/verify/builder/assessments/${asmId}`, {
           method: 'PUT',
+          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
@@ -334,6 +368,7 @@ export default function AssessmentBuilder() {
       } else {
         r = await fetch('/api/verify/builder/assessments', {
           method: 'POST',
+          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
@@ -344,7 +379,8 @@ export default function AssessmentBuilder() {
         const newId = asmId || d.data?.id;
         if (publish) {
           const pr = await fetch(`/api/verify/builder/assessments/${newId}/publish`, {
-            method: 'POST'
+            method: 'POST',
+            credentials: 'include',
           });
           const pd = await pr.json();
           if (pr.ok && pd.success) {
@@ -417,6 +453,17 @@ export default function AssessmentBuilder() {
           toast.error(`${label}: Multi-select MCQ needs at least 2 options.`);
           return false;
         }
+        const selected = parseMcqMultiAnswer(q.correct_answer).filter(c => filledOptions.includes(c));
+        if (selected.length < 1) {
+          toast.error(`${label}: Please select at least one correct option.`);
+          return false;
+        }
+      }
+      if (q.question_type === 'fill_in') {
+        if (!String(q.correct_answer || '').trim()) {
+          toast.error(`${label}: Please enter an expected answer for Fill in the Blank.`);
+          return false;
+        }
       }
       if (q.question_type === 'coding') {
         const validTests = (q.test_cases || []).filter(tc => String(tc.expected_output ?? '').trim());
@@ -487,6 +534,15 @@ export default function AssessmentBuilder() {
         const filledOptions = (q.options || []).filter(opt => String(opt || '').trim());
         if (filledOptions.length < 2) return `${label}: MCQ needs at least 2 options.`;
         if (!q.correct_answer || !filledOptions.includes(q.correct_answer)) return `${label}: select a correct MCQ answer.`;
+      }
+      if (q.question_type === 'mcq_multi') {
+        const filledOptions = (q.options || []).filter(opt => String(opt || '').trim());
+        if (filledOptions.length < 2) return `${label}: Multi-select MCQ needs at least 2 options.`;
+        const selected = parseMcqMultiAnswer(q.correct_answer).filter(c => filledOptions.includes(c));
+        if (selected.length < 1) return `${label}: select at least one correct answer.`;
+      }
+      if (q.question_type === 'fill_in' && !String(q.correct_answer || '').trim()) {
+        return `${label}: enter an expected answer for Fill in the Blank.`;
       }
       if (q.question_type === 'coding') {
         const validTests = (q.test_cases || []).filter(tc => String(tc.expected_output ?? '').trim());
@@ -622,6 +678,13 @@ export default function AssessmentBuilder() {
           <p className="text-sm text-gray-500 mt-1">Create and configure skills assessments</p>
         </div>
         <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => setShowBlueprintModal(true)}
+            className="px-4 py-2.5 rounded-xl bg-purple-50 text-purple-700 border border-purple-200 text-sm font-semibold hover:bg-purple-100 transition-colors flex items-center gap-2"
+          >
+            <Wand2 size={14} /> AI Blueprint
+          </button>
           {step > 1 && (
             <button onClick={() => setStep(step - 1)} className="px-4 py-2.5 rounded-xl bg-gray-100 text-gray-600 text-sm font-medium hover:bg-gray-200 transition-colors">
               Back
@@ -720,6 +783,13 @@ export default function AssessmentBuilder() {
                 <CheckCircle size={12} />
               </div>
               <span className="text-xs font-medium text-gray-700">Show Result Immediately</span>
+            </label>
+            <label data-tooltip="Dynamically adjusts question difficulty (easy/medium/hard) based on candidate answers" className="flex items-center gap-3 cursor-pointer group">
+              <input type="checkbox" checked={isAdaptive} onChange={e => setIsAdaptive(e.target.checked)} className="hidden" />
+              <div className={`w-5 h-5 rounded border flex items-center justify-center transition-colors ${isAdaptive ? 'bg-purple-600 border-purple-600 text-white' : 'border-gray-300 bg-white group-hover:border-purple-400'}`}>
+                <CheckCircle size={12} />
+              </div>
+              <span className="text-xs font-medium text-gray-700">Adaptive Difficulty (CAT)</span>
             </label>
           </div>
         </div>
@@ -887,22 +957,27 @@ export default function AssessmentBuilder() {
                       />
 
                       {/* Type-specific UI */}
-                      {(q.question_type === 'mcq' || q.question_type === 'mcq_multi') && (
+                      {(q.question_type === 'mcq' || q.question_type === 'mcq_multi') && (() => {
+                        const selectedMulti = parseMcqMultiAnswer(q.correct_answer);
+                        return (
                         <div className="space-y-2 mt-4 pl-4 border-l border-gray-200">
                           {(q.options || []).map((opt, oIdx) => (
                             <div key={oIdx} className="flex items-center gap-3">
                               <input
                                 type={q.question_type === 'mcq' ? 'radio' : 'checkbox'}
                                 name={`correct_${i}`}
-                                checked={q.question_type === 'mcq' ? (q.correct_answer === opt && opt !== '') : ((q.correct_answer || '').includes(opt) && opt !== '')}
+                                checked={q.question_type === 'mcq' ? (q.correct_answer === opt && opt !== '') : (selectedMulti.includes(opt) && opt !== '')}
                                 onChange={(e) => {
                                   if (q.question_type === 'mcq') {
                                     updateQuestion(i, 'correct_answer', opt);
                                   } else {
-                                    let curr = q.correct_answer ? q.correct_answer.split('|||') : [];
-                                    if (e.target.checked) curr.push(opt);
-                                    else curr = curr.filter(c => c !== opt);
-                                    updateQuestion(i, 'correct_answer', curr.join('|||'));
+                                    let curr = parseMcqMultiAnswer(q.correct_answer);
+                                    if (e.target.checked) {
+                                      if (!curr.includes(opt)) curr.push(opt);
+                                    } else {
+                                      curr = curr.filter(c => c !== opt);
+                                    }
+                                    updateQuestion(i, 'correct_answer', JSON.stringify(curr));
                                   }
                                 }}
                                 className={`w-4 h-4 accent-purple-600 ${q.question_type === 'mcq_multi' ? 'rounded' : ''}`}
@@ -911,26 +986,100 @@ export default function AssessmentBuilder() {
                                 type="text"
                                 value={opt}
                                 onChange={e => {
+                                  const nextVal = e.target.value;
                                   const newOpts = [...(q.options || [])];
-                                  newOpts[oIdx] = e.target.value;
-                                  updateQuestion(i, 'options', newOpts);
-                                  // Simplified correct answer updates on option text change for demo
-                                  if (q.question_type === 'mcq' && q.correct_answer === opt) updateQuestion(i, 'correct_answer', e.target.value);
+                                  newOpts[oIdx] = nextVal;
+                                  const newQs = [...questions];
+                                  let nextCorrect = q.correct_answer;
+                                  if (q.question_type === 'mcq' && q.correct_answer === opt) {
+                                    nextCorrect = nextVal;
+                                  } else if (q.question_type === 'mcq_multi') {
+                                    const updatedMulti = parseMcqMultiAnswer(q.correct_answer).map(c => (c === opt ? nextVal : c));
+                                    nextCorrect = JSON.stringify(updatedMulti);
+                                  }
+                                  newQs[i] = { ...newQs[i], options: newOpts, correct_answer: nextCorrect };
+                                  setQuestions(newQs);
                                 }}
                                 placeholder={`Option ${oIdx + 1}`}
                                 className="flex-1 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-sm text-gray-700 outline-none focus:border-purple-400"
                               />
-                              <button onClick={() => updateQuestion(i, 'options', q.options.filter((_, idx) => idx !== oIdx))} className="text-gray-400 hover:text-rose-600"><X size={14}/></button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const newOpts = q.options.filter((_, idx) => idx !== oIdx);
+                                  const newQs = [...questions];
+                                  let nextCorrect = q.correct_answer;
+                                  if (q.question_type === 'mcq' && q.correct_answer === opt) nextCorrect = '';
+                                  else if (q.question_type === 'mcq_multi') {
+                                    nextCorrect = JSON.stringify(parseMcqMultiAnswer(q.correct_answer).filter(c => c !== opt));
+                                  }
+                                  newQs[i] = { ...newQs[i], options: newOpts, correct_answer: nextCorrect };
+                                  setQuestions(newQs);
+                                }}
+                                className="text-gray-400 hover:text-rose-600"
+                              >
+                                <X size={14}/>
+                              </button>
                             </div>
                           ))}
-                          <button onClick={() => updateQuestion(i, 'options', [...(q.options || []), ''])} className="text-xs font-medium text-purple-600 hover:text-purple-800 transition-colors mt-2">
+                          <button type="button" onClick={() => updateQuestion(i, 'options', [...(q.options || []), ''])} className="text-xs font-medium text-purple-600 hover:text-purple-800 transition-colors mt-2">
                             + Add Option
                           </button>
+                        </div>
+                        );
+                      })()}
+
+                      {q.question_type === 'fill_in' && (
+                        <div className="mt-4">
+                          <label className="block text-xs font-medium text-gray-600 mb-2">Expected Answer (comma-separate accepted variants)</label>
+                          <input
+                            type="text"
+                            value={q.correct_answer || ''}
+                            onChange={e => updateQuestion(i, 'correct_answer', e.target.value)}
+                            className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 focus:ring-2 focus:ring-purple-100 transition-all"
+                            placeholder="e.g. O(n log n)"
+                          />
+                        </div>
+                      )}
+
+                      {q.question_type === 'file_upload' && (
+                        <div className="mt-4">
+                          <label className="block text-xs font-medium text-gray-600 mb-2">Accepted File Types (Optional)</label>
+                          <input
+                            type="text"
+                            value={q.accepted_file_types || ''}
+                            onChange={e => updateQuestion(i, 'accepted_file_types', e.target.value)}
+                            className="w-full bg-gray-50 border border-gray-200 rounded-xl px-4 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 focus:ring-2 focus:ring-purple-100 transition-all"
+                            placeholder="e.g. .pdf,.docx,.png,.zip (defaults to all standard document/image formats)"
+                          />
                         </div>
                       )}
 
                       {q.question_type === 'coding' && (
                         <div className="space-y-4 mt-4 p-4 bg-gray-50 rounded-xl border border-gray-200">
+                          {isFrameworkCodingQuestion(q) && (
+                            <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+                              <span>
+                                <strong>Framework / server prompt detected:</strong> This question cannot be auto-tested with simple stdin/output test cases. Convert it to <strong>Written Answer</strong> for AI rubric grading.
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const newQs = [...questions];
+                                  newQs[i] = {
+                                    ...newQs[i],
+                                    question_type: 'written',
+                                    model_answer: newQs[i].model_answer || newQs[i].starter_code || '',
+                                  };
+                                  setQuestions(newQs);
+                                  toast.success('Converted to Written Answer (AI Graded)');
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-700 transition-colors"
+                              >
+                                Convert to Written Answer
+                              </button>
+                            </div>
+                          )}
                           <div className="flex gap-4 items-center flex-wrap">
                             <select value={q.programming_language || 'python'} onChange={e => updateQuestion(i, 'programming_language', e.target.value)} className="bg-white border border-gray-200 rounded-lg px-3 py-2 text-sm text-gray-700 outline-none focus:border-purple-400">
                               <option value="python">Python</option>
@@ -1243,6 +1392,136 @@ export default function AssessmentBuilder() {
           </div>
         </div>
       ,
+        document.body
+      )}
+
+      {/* AI Blueprint Generator Modal */}
+      {showBlueprintModal && createPortal(
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-gray-200 space-y-4">
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <div className="flex items-center gap-2 text-purple-700 font-bold">
+                <Wand2 size={18} />
+                <h3>AI Assessment Blueprint Generator</h3>
+              </div>
+              <button type="button" onClick={() => setShowBlueprintModal(false)} className="p-1 text-gray-400 hover:text-gray-600">
+                <X size={18} />
+              </button>
+            </div>
+            <p className="text-xs text-gray-500">
+              Automatically builds sections and questions from your topic & target skills, reusing matching Question Bank items first.
+            </p>
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-gray-600 mb-1">Role or Topic *</label>
+                <input
+                  type="text"
+                  value={bpTopic}
+                  onChange={e => setBpTopic(e.target.value)}
+                  placeholder="e.g. Senior Backend Engineer (Python & SQL)"
+                  className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm outline-none focus:border-purple-400"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-gray-600 mb-1">Target Skills (comma-separated)</label>
+                <input
+                  type="text"
+                  value={bpSkills}
+                  onChange={e => setBpSkills(e.target.value)}
+                  placeholder="e.g. FastAPI, PostgreSQL, Asyncio, System Design"
+                  className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm outline-none focus:border-purple-400"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-600 mb-1">Question Count</label>
+                  <input
+                    type="number"
+                    min="2"
+                    max="25"
+                    value={bpCount}
+                    onChange={e => setBpCount(parseInt(e.target.value, 10) || 8)}
+                    className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm outline-none focus:border-purple-400"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-gray-600 mb-1">Difficulty</label>
+                  <select
+                    value={bpDifficulty}
+                    onChange={e => setBpDifficulty(e.target.value)}
+                    className="w-full bg-gray-50 border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm outline-none focus:border-purple-400"
+                  >
+                    <option value="easy">Easy</option>
+                    <option value="medium">Medium</option>
+                    <option value="hard">Hard</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-gray-100">
+              <button
+                type="button"
+                onClick={() => setShowBlueprintModal(false)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-gray-600 hover:bg-gray-100"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={generatingBlueprint}
+                onClick={async () => {
+                  if (!bpTopic.trim()) {
+                    toast.error('Please enter a role or topic');
+                    return;
+                  }
+                  setGeneratingBlueprint(true);
+                  try {
+                    const r = await fetch('/api/verify/builder/generate-blueprint', {
+                      method: 'POST',
+                      credentials: 'include',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        topic: bpTopic.trim(),
+                        target_skills: bpSkills.split(',').map(s => s.trim()).filter(Boolean),
+                        total_questions: bpCount,
+                        difficulty: bpDifficulty,
+                      }),
+                    });
+                    const d = await r.json().catch(() => ({}));
+                    if (r.ok && d.success && d.data) {
+                      const bp = d.data;
+                      if (bp.title) setTitle(bp.title);
+                      if (bp.description) setDescription(bp.description);
+                      if (bp.type) setType(bp.type);
+                      if (bp.time_limit_minutes) setTimeLimit(bp.time_limit_minutes);
+                      if (bp.pass_score) setPassScore(bp.pass_score);
+                      if (Array.isArray(bp.sections)) setSections(bp.sections);
+                      if (Array.isArray(bp.questions)) {
+                        setQuestions(bp.questions.map((q, idx) => ({
+                          ...q,
+                          id: `bp_${Date.now()}_${idx}`,
+                        })));
+                      }
+                      setShowBlueprintModal(false);
+                      setStep(2);
+                      toast.success(`Blueprint ready! (${bp.reused_from_bank_count || 0} reused from Question Bank)`);
+                    } else {
+                      toast.error(extractErrorMessage(d?.detail, 'Failed to generate blueprint'));
+                    }
+                  } catch (e) {
+                    toast.error(extractErrorMessage(e, 'Blueprint generation failed'));
+                  } finally {
+                    setGeneratingBlueprint(false);
+                  }
+                }}
+                className="px-5 py-2 rounded-xl bg-purple-600 text-white text-xs font-semibold hover:bg-purple-700 disabled:opacity-50 flex items-center gap-2"
+              >
+                {generatingBlueprint ? <Loader2 size={14} className="animate-spin" /> : <Wand2 size={14} />}
+                {generatingBlueprint ? 'Generating...' : 'Generate Assessment'}
+              </button>
+            </div>
+          </div>
+        </div>,
         document.body
       )}
     </div>

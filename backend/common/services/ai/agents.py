@@ -154,7 +154,7 @@ class AIAgents:
                 "required_skills": job_role_profile.get("required_skills"),
                 "min_experience": job_role_profile.get("min_experience")
             }
-        })
+        }, default=str)
         return await self.ai.generate_json(
             prompt=f"Act as an expert technical recruiter. Thoroughly analyze and score this candidate's fit for the job role based on the data provided. Be rigorous and objective. Rank the candidate from 1 to 100, where 100 is a perfect unicorn match.\n\n{prompt}",
             system_prompt=ROLE_FIT_SYSTEM
@@ -180,7 +180,7 @@ class AIAgents:
             "scores_per_question": scores,
             "total_score": total_score,
             "passed": passed
-        })
+        }, default=str)
         return await self.ai.generate_json(
             prompt=f"Generate assessment feedback:\n\n{prompt}",
             system_prompt=FEEDBACK_SYSTEM
@@ -191,7 +191,7 @@ class AIAgents:
         prompt = json.dumps({
             "candidate_name": candidate_name,
             "details": details
-        })
+        }, default=str)
         return await self.ai.generate_json(
             prompt=f"Generate a personalized offer letter for:\n\n{prompt}",
             system_prompt=GENERATE_OFFER_LETTER_SYSTEM

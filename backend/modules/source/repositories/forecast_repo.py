@@ -287,7 +287,7 @@ class ForecastRepository:
             conn = get_db_connection()
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 self._set_search_path(cur)
-                cur.execute("SELECT id, title, description, type, status FROM assessments ORDER BY created_at DESC LIMIT 100")
+                cur.execute("SELECT id, title, description, type, status FROM assessments WHERE COALESCE(is_deleted, FALSE) = FALSE ORDER BY created_at DESC LIMIT 100")
                 assessments = [dict(r) for r in cur.fetchall()]
 
                 cur.execute(

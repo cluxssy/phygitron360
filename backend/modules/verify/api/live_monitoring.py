@@ -56,50 +56,67 @@ async def live_monitor_endpoint(websocket: WebSocket, asm_id: int):
         await websocket.close(code=4001)
         return
 
+    from datetime import datetime
+    from backend.core.database import get_db_connection
+    from backend.core.auth import _normalize_roles, _resolve_permissions, _resolve_tenant_modules
+    from backend.core.permissions import P, _is_platform_admin
+    from psycopg2.extras import RealDictCursor
+
+    conn = get_db_connection()
     try:
-        from backend.core.database import get_db_connection
-        from psycopg2.extras import RealDictCursor
-        conn = get_db_connection()
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("SET search_path TO public")
-            cur.execute("SELECT user_id, tenant_id FROM sessions WHERE session_token = %s", (token,))
+            cur.execute(
+                "SELECT user_id, tenant_id, expires_at FROM sessions WHERE session_token = %s",
+                (token,),
+            )
             sess = cur.fetchone()
             if not sess:
                 await websocket.close(code=4001)
                 return
 
-            # ── Permission check: verify.monitoring.view ──────────────────
-            user_id  = sess["user_id"]
+            expires_at = sess.get("expires_at")
+            if isinstance(expires_at, str):
+                try:
+                    expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+                except Exception:
+                    expires_at = None
+            if expires_at and datetime.now() > expires_at:
+                await websocket.close(code=4001)
+                return
+
+            user_id = sess["user_id"]
             tenant_id = sess["tenant_id"] or "public"
             cur.execute(f'SET search_path TO "{tenant_id}"')
-            cur.execute("SELECT role FROM users WHERE id = %s", (user_id,))
+            cur.execute(
+                "SELECT role, roles, templates, is_active FROM users WHERE id = %s",
+                (user_id,),
+            )
             user_row = cur.fetchone()
-            role = (user_row["role"] if user_row else "") or ""
-
-            # super_admin bypass
-            has_monitoring = role in ("super_admin", "superadmin")
-
-            if not has_monitoring:
-                cur.execute(
-                    "SELECT 1 FROM role_permissions WHERE role = %s AND permission = 'verify.monitoring.view'",
-                    (role,)
-                )
-                has_monitoring = cur.fetchone() is not None
-
-            if not has_monitoring:
-                cur.execute(
-                    "SELECT 1 FROM user_permissions WHERE user_id = %s AND permission = 'verify.monitoring.view' AND granted = TRUE",
-                    (user_id,)
-                )
-                has_monitoring = cur.fetchone() is not None
-
-            if not has_monitoring:
-                await websocket.close(code=4003)
+            if not user_row or not user_row.get("is_active", 1):
+                await websocket.close(code=4001)
                 return
+
+            raw_roles = list(user_row.get("templates") or []) + list(user_row.get("roles") or [])
+            raw_roles.append(user_row.get("role"))
+            norm_roles = _normalize_roles(raw_roles)
+
+            if not _is_platform_admin(norm_roles):
+                modules_enabled = [m.lower() for m in _resolve_tenant_modules(tenant_id, cur)]
+                if "verify" not in modules_enabled:
+                    await websocket.close(code=4003)
+                    return
+
+                perms = _resolve_permissions(user_id, norm_roles, tenant_id, cur)
+                if not perms.get(P.MODULE_VERIFY_ACCESS) or not perms.get(P.VERIFY_MONITORING_VIEW):
+                    await websocket.close(code=4003)
+                    return
     except Exception as e:
         logger.error(f"WebSocket auth error: {e}")
         await websocket.close(code=4000)
         return
+    finally:
+        conn.close()
 
     await manager.connect(websocket, asm_id)
     try:

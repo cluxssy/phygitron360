@@ -9,6 +9,7 @@ import { toast } from 'react-hot-toast';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../../../core/auth/AuthContext';
 import { extractErrorMessage } from '../../../core/utils/validators';
+import { isResultPassed } from '../utils/resultHelpers';
 
 const STATUS_STYLE = {
   pending:     'bg-amber-50 text-amber-700 border-amber-200',
@@ -16,6 +17,7 @@ const STATUS_STYLE = {
   in_progress: 'bg-blue-50 text-blue-700 border-blue-200',
   submitted:   'bg-emerald-50 text-emerald-700 border-emerald-200',
   graded:      'bg-indigo-50 text-indigo-700 border-indigo-200',
+  terminated:  'bg-rose-50 text-rose-700 border-rose-200',
   expired:     'bg-rose-50 text-rose-700 border-rose-200',
 };
 
@@ -145,15 +147,15 @@ export default function CandidateDashboard({ activeTab: propTab }) {
   }, [assignments]);
 
   const completedAssignments = useMemo(() => {
-    return assignments.filter(a => ['submitted', 'graded'].includes(a.status?.toLowerCase()));
+    return assignments.filter(a => ['submitted', 'graded', 'terminated'].includes(a.status?.toLowerCase()));
   }, [assignments]);
 
   const passedResults = useMemo(() => {
-    return results.filter(r => r.pass_status === 'pass' || r.passed === true);
+    return results.filter(r => isResultPassed(r) === true);
   }, [results]);
 
   const failedResults = useMemo(() => {
-    return results.filter(r => r.pass_status === 'fail' || (r.passed === false && r.score !== null && r.score !== undefined));
+    return results.filter(r => isResultPassed(r) === false);
   }, [results]);
 
   const averageScore = useMemo(() => {
@@ -170,9 +172,10 @@ export default function CandidateDashboard({ activeTab: propTab }) {
   }, [results]);
 
   const passRate = useMemo(() => {
-    if (results.length === 0) return 0;
-    return Math.round((passedResults.length / results.length) * 100);
-  }, [results, passedResults]);
+    const evaluated = passedResults.length + failedResults.length;
+    if (evaluated === 0) return 0;
+    return Math.round((passedResults.length / evaluated) * 100);
+  }, [passedResults, failedResults]);
 
   // Filtered lists
   const filteredAssignments = useMemo(() => {
@@ -186,7 +189,7 @@ export default function CandidateDashboard({ activeTab: propTab }) {
 
       if (assessmentFilter === 'pending') return s === 'pending';
       if (assessmentFilter === 'in_progress') return s === 'started' || s === 'in_progress';
-      if (assessmentFilter === 'completed') return s === 'submitted' || s === 'graded';
+      if (assessmentFilter === 'completed') return s === 'submitted' || s === 'graded' || s === 'terminated';
       if (assessmentFilter === 'expired') return s === 'expired';
       return true;
     });
@@ -199,11 +202,9 @@ export default function CandidateDashboard({ activeTab: propTab }) {
 
       if (!matchesSearch) return false;
 
-      const isPass = r.pass_status === 'pass' || r.passed === true;
-      const isFail = r.pass_status === 'fail' || (r.passed === false && r.score !== null && r.score !== undefined);
-
-      if (historyFilter === 'passed') return isPass;
-      if (historyFilter === 'failed') return isFail;
+      const passState = isResultPassed(r);
+      if (historyFilter === 'passed') return passState === true;
+      if (historyFilter === 'failed') return passState === false;
       return true;
     });
   }, [results, historyFilter, historySearch]);
@@ -425,8 +426,9 @@ export default function CandidateDashboard({ activeTab: propTab }) {
               ) : (
                 <div className="space-y-3">
                   {results.slice(0, 3).map((r, idx) => {
-                    const pct = Math.round(r.percentage_score ?? r.score ?? 0);
-                    const passed = r.pass_status === 'pass' || r.passed === true;
+                    const isScoreAvailable = r.score !== null && r.score !== undefined;
+                    const pct = isScoreAvailable ? Math.round(r.percentage_score ?? r.score ?? 0) : null;
+                    const passState = isResultPassed(r);
                     const resKey = r.result_id || r.id || idx;
 
                     return (
@@ -439,9 +441,15 @@ export default function CandidateDashboard({ activeTab: propTab }) {
                         </div>
 
                         <div className="flex items-center gap-3">
-                          <span className={`px-2.5 py-1 rounded-lg text-xs font-bold border ${passed ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-700 border-rose-200'}`}>
-                            {pct}% {passed ? 'Pass' : 'Fail'}
-                          </span>
+                          {isScoreAvailable ? (
+                            <span className={`px-2.5 py-1 rounded-lg text-xs font-bold border ${passState === true ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-rose-50 text-rose-700 border-rose-200'}`}>
+                              {pct}% {passState === true ? 'Pass' : 'Fail'}
+                            </span>
+                          ) : (
+                            <span className="px-2.5 py-1 rounded-lg text-xs font-bold border bg-gray-100 text-gray-600 border-gray-200">
+                              {r.result_pending_release ? 'Pending Release' : 'Grading'}
+                            </span>
+                          )}
                           <button
                             type="button"
                             onClick={() => navigate(`/verify?tab=result&result_id=${r.result_id || r.id}`)}
@@ -566,7 +574,7 @@ export default function CandidateDashboard({ activeTab: propTab }) {
               {filteredAssignments.map((a, idx) => {
                 const s = a.status?.toLowerCase();
                 const isActionable = s === 'pending' || s === 'started' || s === 'in_progress';
-                const isCompleted = s === 'submitted' || s === 'graded';
+                const isCompleted = s === 'submitted' || s === 'graded' || s === 'terminated';
                 const isStarted = s === 'started' || s === 'in_progress';
                 const keyId = a.assignment_id || a.assessment_id || a.id || idx;
 
@@ -629,9 +637,13 @@ export default function CandidateDashboard({ activeTab: propTab }) {
                             if (a.result_id) navigate(`/verify?tab=result&result_id=${a.result_id}`);
                             else handleTabSwitch('history');
                           }}
-                          className="w-full py-2.5 rounded-xl bg-gray-100 text-gray-700 text-xs font-semibold hover:bg-gray-200 transition flex items-center justify-center gap-2"
+                          className={`w-full py-2.5 rounded-xl text-xs font-semibold transition flex items-center justify-center gap-2 ${
+                            s === 'terminated'
+                              ? 'bg-rose-50 text-rose-700 hover:bg-rose-100'
+                              : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                          }`}
                         >
-                          <BarChart2 size={14} /> View Result
+                          <BarChart2 size={14} /> {s === 'terminated' ? 'Terminated — View Details' : 'View Result'}
                         </button>
                       )}
 
@@ -739,7 +751,7 @@ export default function CandidateDashboard({ activeTab: propTab }) {
                 {filteredResults.map((r, idx) => {
                   const pct = Math.round(r.percentage_score ?? r.score ?? 0);
                   const isScoreAvailable = r.score !== null && r.score !== undefined;
-                  const passed = r.pass_status === 'pass' || r.passed === true;
+                  const passed = isResultPassed(r) === true;
 
                   return (
                     <div
@@ -849,20 +861,21 @@ export default function CandidateDashboard({ activeTab: propTab }) {
                 <h3 className="text-sm font-bold text-gray-800 mb-4">Score Distribution</h3>
                 <div className="space-y-3">
                   {results.map((r, idx) => {
-                    const score = Math.round(r.percentage_score ?? r.score ?? 0);
-                    const passed = r.pass_status === 'pass' || r.passed === true;
+                    const isScoreAvail = r.score !== null && r.score !== undefined;
+                    const score = isScoreAvail ? Math.round(r.percentage_score ?? r.score ?? 0) : 0;
+                    const passed = isResultPassed(r) === true;
 
                     return (
                       <div key={idx} className="flex items-center gap-4 text-xs">
                         <span className="w-48 font-medium text-gray-800 truncate">{r.title || 'Assessment'}</span>
                         <div className="flex-1 h-3 bg-gray-100 rounded-full overflow-hidden">
                           <div
-                            className={`h-full rounded-full transition-all duration-700 ${passed ? 'bg-emerald-500' : 'bg-rose-500'}`}
-                            style={{ width: `${score}%` }}
+                            className={`h-full rounded-full transition-all duration-700 ${!isScoreAvail ? 'bg-gray-300' : passed ? 'bg-emerald-500' : 'bg-rose-500'}`}
+                            style={{ width: `${isScoreAvail ? score : 0}%` }}
                           />
                         </div>
-                        <span className={`w-12 text-right font-bold ${passed ? 'text-emerald-600' : 'text-rose-600'}`}>
-                          {score}%
+                        <span className={`w-16 text-right font-bold ${!isScoreAvail ? 'text-gray-400' : passed ? 'text-emerald-600' : 'text-rose-600'}`}>
+                          {isScoreAvail ? `${score}%` : 'Pending'}
                         </span>
                       </div>
                     );

@@ -344,11 +344,13 @@ class JobService:
                 # Auto-assign latest active assessment
                 if user_id:
                     try:
-                        from backend.core.database import get_db_connection
+                        from backend.core.database import get_db_connection, validate_schema_name
                         from psycopg2.extras import RealDictCursor
+                        schema = validate_schema_name(self.tenant_id or "public")
                         with get_db_connection() as asm_conn:
                             with asm_conn.cursor(cursor_factory=RealDictCursor) as asm_cur:
-                                asm_cur.execute("SELECT id FROM assessments WHERE status='active' ORDER BY id DESC LIMIT 1")
+                                asm_cur.execute(f'SET search_path TO "{schema}", public')
+                                asm_cur.execute("SELECT id FROM assessments WHERE status='active' AND COALESCE(is_deleted, FALSE) = FALSE ORDER BY id DESC LIMIT 1")
                                 asm = asm_cur.fetchone()
                                 if asm:
                                     asm_cur.execute("SELECT 1 FROM assessment_assignments WHERE assessment_id=%s AND user_id=%s", (asm['id'], user_id))

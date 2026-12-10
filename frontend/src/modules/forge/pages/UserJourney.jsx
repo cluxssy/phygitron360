@@ -201,7 +201,7 @@ export default function UserJourney({ embedded = false }) {
                                  <span className="badge badge-success" style={{ padding: '6px 12px' }}>Completed</span>
                                ) : (
                                  <Link 
-                                   to={step.type === 'verify' ? `/verify/assessment/${step.reference_id}` : `/forge/course/${step.reference_id}`}
+                                   to={step.type === 'verify' ? `/verify?tab=take&asm_id=${step.reference_id}` : `/forge/course/${step.reference_id}`}
                                    className={`btn ${isCurrent ? 'btn-primary' : 'btn-disabled btn-ghost'}`}
                                    style={{ borderRadius: '100px', padding: '10px 24px', fontSize: '0.85rem' }}
                                    onClick={e => !isCurrent && e.preventDefault()}

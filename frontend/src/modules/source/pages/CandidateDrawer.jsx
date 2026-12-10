@@ -5,7 +5,7 @@ import {
   AlertTriangle, ExternalLink, UserCheck, Send,
   Star, Loader2, ChevronRight,
   Globe, Calendar, DollarSign, Activity, FileText,
-  Award, Globe2, BookOpen, Plus, Trash2, Edit, Download, Tag, Target
+  Award, Globe2, BookOpen, Plus, Trash2, Edit, Download, Tag, Target, Bot
 } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import {
@@ -199,7 +199,7 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
           setProfile(d.data); 
           if (d.data.user_id) {
             setLoadingAssessments(true);
-            fetch(`/api/verify/submissions/user/${d.data.user_id}/results`)
+            fetch(`/api/verify/submissions/user/${d.data.user_id}/results`, { credentials: 'include' })
               .then(r2 => r2.json())
               .then(d2 => { if (d2.success) setAssessmentResults(d2.data || []); })
               .catch(() => {})
@@ -818,7 +818,30 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
                 {/* Assessment Results */}
                 {(loadingAssessments || assessmentResults.length > 0) && (
                   <section>
-                    <SectionLabel icon={<CheckCircle size={13} />} label="Assessment Results" />
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <SectionLabel icon={<CheckCircle size={13} />} label="Assessment Results" />
+                      {data?.user_id && assessmentResults.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const r = await fetch(`/api/verify/submissions/user/${data.user_id}/readiness-summary`, { credentials: 'include' });
+                              const d2 = await r.json().catch(() => ({}));
+                              if (r.ok && d2.success && d2.data) {
+                                toast.success(`Readiness: ${String(d2.data.readiness_level || 'reviewed').toUpperCase()} — ${d2.data.summary}`, { duration: 6000 });
+                              } else {
+                                toast.error(d2.detail || 'Could not generate readiness summary');
+                              }
+                            } catch (_) {
+                              toast.error('Readiness summary failed');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-primary/15 border border-primary/30 text-primary text-[10px] font-bold hover:bg-primary/25 transition-colors"
+                        >
+                          <Bot size={11} /> AI Readiness Brief
+                        </button>
+                      )}
+                    </div>
                     {loadingAssessments ? (
                       <div className="flex items-center gap-2 text-white/40 text-xs">
                         <Loader2 size={12} className="animate-spin" /> Loading results...
@@ -828,12 +851,15 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
                         {assessmentResults.map((ar, i) => (
                           <div key={i} className="glass-panel p-4 flex flex-col gap-2">
                             <div className="flex items-start justify-between">
-                              <span className="text-xs font-bold text-white">{ar.assessment?.title || `Assessment #${ar.assessment_id}`}</span>
-                              {ar.pass_status !== null && (
-                                <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg border uppercase ${ar.pass_status ? 'bg-emerald-400/10 border-emerald-400/20 text-emerald-400' : 'bg-rose-400/10 border-rose-400/20 text-rose-400'}`}>
-                                  {ar.pass_status ? 'Passed' : 'Failed'}
-                                </span>
-                              )}
+                              <span className="text-xs font-bold text-white">{ar.title || ar.assessment_title || ar.assessment?.title || `Assessment #${ar.assessment_id}`}</span>
+                              {ar.pass_status !== null && ar.pass_status !== undefined && (() => {
+                                const passed = ar.pass_status === true || ar.pass_status === 'passed';
+                                return (
+                                  <span className={`text-[10px] font-black px-2 py-0.5 rounded-lg border uppercase ${passed ? 'bg-emerald-400/10 border-emerald-400/20 text-emerald-400' : 'bg-rose-400/10 border-rose-400/20 text-rose-400'}`}>
+                                    {passed ? 'Passed' : 'Failed'}
+                                  </span>
+                                );
+                              })()}
                             </div>
                             <div className="flex items-center gap-4 text-xs text-white/60">
                               <span>Score: <strong className="text-white">{ar.score !== null ? `${ar.score}%` : 'Pending'}</strong></span>

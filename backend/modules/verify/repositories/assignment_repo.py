@@ -30,15 +30,11 @@ class AssignmentRepository:
                     cur.execute('''
                         SELECT u.id, u.username, u.role, u.is_active,
                                aa.id AS assignment_id, aa.status AS assignment_status,
-                               CASE 
-                                   WHEN LOWER(u.username) = 'cluxssy25@gmail.com' THEN FALSE
-                                   WHEN aa.id IS NOT NULL THEN TRUE 
-                                   ELSE FALSE 
-                               END AS is_assigned
+                               CASE WHEN aa.id IS NOT NULL THEN TRUE ELSE FALSE END AS is_assigned
                         FROM users u
                         LEFT JOIN assessment_assignments aa ON aa.user_id = u.id AND aa.assessment_id = %s
                         WHERE u.role != 'candidate' AND u.is_active = 1
-                        ORDER BY (CASE WHEN LOWER(u.username) = 'cluxssy25@gmail.com' THEN FALSE ELSE (aa.id IS NOT NULL) END) ASC, u.username ASC
+                        ORDER BY (aa.id IS NOT NULL) ASC, u.username ASC
                     ''', (assessment_id,))
                 else:
                     cur.execute('''
@@ -104,7 +100,13 @@ class AssignmentRepository:
                         ar.submitted_at    AS graded_at
                     FROM assessment_assignments aa
                     JOIN assessments a ON a.id = aa.assessment_id
-                    LEFT JOIN assessment_results ar ON ar.assessment_id = a.id AND ar.user_id = aa.user_id
+                    LEFT JOIN LATERAL (
+                        SELECT id, score, pass_status, submitted_at
+                        FROM assessment_results
+                        WHERE assessment_id = a.id AND user_id = aa.user_id
+                        ORDER BY submitted_at DESC NULLS LAST, id DESC
+                        LIMIT 1
+                    ) ar ON TRUE
                     WHERE aa.user_id = %s AND a.is_deleted = FALSE
                     ORDER BY aa.created_at DESC
                     """,
@@ -256,11 +258,15 @@ class AssignmentRepository:
 
     def start_session(self, asm_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         """
-        Start or resume a session.
+        Start or resume an assigned session.
+        - Unassigned or non-active assessment: raises PermissionError.
+        - Already submitted / graded / terminated / expired: raises PermissionError.
+        - Deadline elapsed before starting: marks expired and raises PermissionError.
         - Fresh start: sets started_at, status='in_progress'. Returns session meta.
-        - Resume (already started): increments resume_count. Returns session meta.
-        - Not assigned: auto-creates assignment on the fly if assessment exists.
+        - Resume (already started): increments resume_count without resetting started_at.
         """
+        from datetime import datetime, timezone
+
         conn = get_db_connection()
         try:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -269,77 +275,77 @@ class AssignmentRepository:
                     """
                     SELECT aa.id, aa.started_at, aa.resume_count, aa.strike_count,
                            aa.terminated_by_proctor, aa.proctoring_config, aa.status,
-                           a.time_limit_minutes
+                           aa.deadline,
+                           a.time_limit_minutes, a.status AS assessment_status, a.is_deleted
                     FROM assessment_assignments aa
                     JOIN assessments a ON a.id = aa.assessment_id
                     WHERE aa.assessment_id = %s AND aa.user_id = %s
+                    LIMIT 1
                     """,
                     (asm_id, user_id)
                 )
                 row = cur.fetchone()
                 if not row:
-                    cur.execute(
-                        "SELECT id, time_limit_minutes FROM assessments WHERE id = %s AND is_deleted = FALSE",
-                        (asm_id,)
-                    )
-                    asm_row = cur.fetchone()
-                    if not asm_row:
-                        return None
-                    
-                    cur.execute(
-                        """
-                        INSERT INTO assessment_assignments (assessment_id, user_id, assigned_by, status, started_at)
-                        VALUES (%s, %s, %s, 'in_progress', CURRENT_TIMESTAMP)
-                        RETURNING id, started_at, strike_count, resume_count, terminated_by_proctor, proctoring_config, status
-                        """,
-                        (asm_id, user_id, user_id)
-                    )
-                    new_aa = cur.fetchone()
-                    conn.commit()
-                    limit_mins = int(asm_row['time_limit_minutes']) if asm_row.get('time_limit_minutes') else None
-                    return {
-                        "assignment_id": new_aa['id'],
-                        "session_already_started": False,
-                        "strike_count": 0,
-                        "terminated_by_proctor": False,
-                        "proctoring_config": None,
-                        "time_remaining_seconds": (limit_mins * 60) if limit_mins else None,
-                    }
+                    return None
 
-                limit_mins = int(row['time_limit_minutes']) if row.get('time_limit_minutes') else None
-                if row['started_at'] is None:
-                    # Fresh start
+                if row.get("is_deleted") or (row.get("assessment_status") or "").lower() != "active":
+                    raise PermissionError("This assessment is not currently active.")
+
+                status_lower = (row.get("status") or "").lower()
+                if row.get("terminated_by_proctor") or status_lower == "terminated":
+                    raise PermissionError("This assessment was terminated due to proctoring violations.")
+                if status_lower in ("submitted", "graded"):
+                    raise PermissionError("You have already submitted this assessment.")
+                if status_lower == "expired":
+                    raise PermissionError("The deadline for this assessment has expired.")
+
+                now = datetime.now(timezone.utc)
+                deadline = row.get("deadline")
+                if deadline is not None:
+                    if isinstance(deadline, str):
+                        try:
+                            deadline = datetime.fromisoformat(deadline.replace("Z", "+00:00"))
+                        except Exception:
+                            deadline = None
+                    if isinstance(deadline, datetime):
+                        if deadline.tzinfo is None:
+                            deadline = deadline.replace(tzinfo=timezone.utc)
+                        if row["started_at"] is None and now > deadline:
+                            cur.execute(
+                                "UPDATE assessment_assignments SET status = 'expired', updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                                (row["id"],),
+                            )
+                            conn.commit()
+                            raise PermissionError("The deadline for this assessment has passed.")
+
+                limit_mins = int(row["time_limit_minutes"]) if row.get("time_limit_minutes") else None
+                if row["started_at"] is None:
                     cur.execute(
                         """
                         UPDATE assessment_assignments
                         SET status = 'in_progress', started_at = CURRENT_TIMESTAMP,
                             updated_at = CURRENT_TIMESTAMP
-                        WHERE assessment_id = %s AND user_id = %s
+                        WHERE id = %s
                         RETURNING started_at
                         """,
-                        (asm_id, user_id)
+                        (row["id"],)
                     )
-                    new_row = cur.fetchone()
-                    started_at = new_row['started_at'] if new_row else None
+                    cur.fetchone()
                     time_remaining = (limit_mins * 60) if limit_mins else None
                 else:
-                    # Resume — bump resume_count, do NOT reset started_at
                     cur.execute(
                         """
                         UPDATE assessment_assignments
                         SET resume_count = COALESCE(resume_count, 0) + 1,
                             updated_at = CURRENT_TIMESTAMP
-                        WHERE assessment_id = %s AND user_id = %s
+                        WHERE id = %s
                         """,
-                        (asm_id, user_id)
+                        (row["id"],)
                     )
-                    started_at = row['started_at']
+                    started_at = row["started_at"]
                     if limit_mins and started_at:
-                        from datetime import datetime, timezone
-                        now = datetime.now(timezone.utc)
                         if started_at.tzinfo is None:
-                            from datetime import timezone as tz
-                            started_at = started_at.replace(tzinfo=tz.utc)
+                            started_at = started_at.replace(tzinfo=timezone.utc)
                         elapsed = (now - started_at).total_seconds()
                         time_remaining = max(0, int(limit_mins * 60 - elapsed))
                     else:
@@ -347,11 +353,11 @@ class AssignmentRepository:
 
                 conn.commit()
                 return {
-                    "assignment_id": row['id'],
-                    "session_already_started": row['started_at'] is not None,
-                    "strike_count": row['strike_count'] or 0,
-                    "terminated_by_proctor": row['terminated_by_proctor'] or False,
-                    "proctoring_config": row['proctoring_config'],
+                    "assignment_id": row["id"],
+                    "session_already_started": row["started_at"] is not None,
+                    "strike_count": row["strike_count"] or 0,
+                    "terminated_by_proctor": row["terminated_by_proctor"] or False,
+                    "proctoring_config": row["proctoring_config"],
                     "time_remaining_seconds": time_remaining,
                 }
         finally:
@@ -371,10 +377,9 @@ class AssignmentRepository:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 self._set_search_path(cur)
 
-                # Fetch current assignment
                 cur.execute(
                     """
-                    SELECT id, strike_count, terminated_by_proctor
+                    SELECT id, strike_count, terminated_by_proctor, proctoring_config, status
                     FROM assessment_assignments
                     WHERE assessment_id = %s AND user_id = %s
                     """,
@@ -382,16 +387,32 @@ class AssignmentRepository:
                 )
                 row = cur.fetchone()
                 if not row:
-                    return {"strike_count": 0, "terminated_by_proctor": False}
+                    raise PermissionError("No assignment found for this assessment.")
 
                 assignment_id = row['id']
 
-                # If already terminated, return current state without incrementing
-                if row['terminated_by_proctor']:
-                    return {"strike_count": row['strike_count'], "terminated_by_proctor": True}
+                if row['terminated_by_proctor'] or (row.get('status') or '').lower() == 'terminated':
+                    return {"strike_count": row['strike_count'] or 0, "terminated_by_proctor": True}
+
+                if (row.get('status') or '').lower() in ('submitted', 'graded'):
+                    return {"strike_count": row['strike_count'] or 0, "terminated_by_proctor": False}
+
+                cfg = row.get('proctoring_config')
+                if isinstance(cfg, str):
+                    try:
+                        cfg = json.loads(cfg)
+                    except Exception:
+                        cfg = {}
+                cfg = cfg if isinstance(cfg, dict) else {}
+
+                if cfg.get('disabled') is True or cfg.get('strictness') in ('none', 'disabled'):
+                    return {"strike_count": row['strike_count'] or 0, "terminated_by_proctor": False}
+
+                server_max = cfg.get('max_strikes')
+                effective_max = int(server_max) if isinstance(server_max, (int, float)) and server_max > 0 else max_strikes
 
                 new_count = (row['strike_count'] or 0) + 1
-                should_terminate = is_terminal or new_count >= max_strikes
+                should_terminate = new_count >= effective_max
 
                 cur.execute(
                     """
@@ -405,7 +426,6 @@ class AssignmentRepository:
                     (new_count, should_terminate, should_terminate, assignment_id)
                 )
 
-                # Write detailed strike record to proctoring_strikes
                 try:
                     cur.execute(
                         """
