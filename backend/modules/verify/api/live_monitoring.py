@@ -420,8 +420,6 @@ async def live_monitor_endpoint(websocket: WebSocket, asm_id: int):
     ctx = await _authenticate_ws(websocket, asm_id, require_monitor=True)
     if not ctx:
         return
-    finally:
-        conn.close()
 
     await manager.connect(websocket, asm_id)
     try:

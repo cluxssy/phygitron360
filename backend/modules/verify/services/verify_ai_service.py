@@ -58,7 +58,10 @@ def _safe_extract_upload_preview(file_url: str, max_chars: int = 8000) -> str:
                 return f.read(max_chars)
         if ext == ".pdf":
             try:
-                from pypdf import PdfReader
+                try:
+                    from pypdf import PdfReader
+                except ImportError:
+                    from PyPDF2 import PdfReader
                 reader = PdfReader(target_path)
                 chunks = [page.extract_text() or "" for page in reader.pages[:8]]
                 return "\n".join(chunks)[:max_chars]
