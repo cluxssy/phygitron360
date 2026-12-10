@@ -71,6 +71,13 @@ export default function LiveMonitor() {
               status: event.details.terminated_by_proctor ? 'terminated' : c.status 
             } : c
           ));
+        } else if (event.event_type === 'submission_completed') {
+          setCandidates(prev => prev.map(c => 
+            c.user_id === event.user_id ? { 
+              ...c, 
+              status: event.details?.is_malpractice ? 'terminated' : 'submitted'
+            } : c
+          ));
         }
       } catch(e) { console.error('WebSocket msg error', e); }
     };
@@ -139,7 +146,7 @@ export default function LiveMonitor() {
                         <span className={`px-2 py-1 rounded text-xs font-semibold uppercase tracking-wider ${
                           c.status === 'in_progress' ? 'bg-amber-50 text-amber-600' :
                           c.status === 'terminated' ? 'bg-rose-50 text-rose-600' :
-                          c.status === 'completed' ? 'bg-emerald-50 text-emerald-600' :
+                          (c.status === 'submitted' || c.status === 'graded' || c.status === 'completed') ? 'bg-emerald-50 text-emerald-600' :
                           'bg-gray-100 text-gray-500'
                         }`}>
                           {c.status}
@@ -183,6 +190,8 @@ export default function LiveMonitor() {
                       <div>
                         {isStrike ? (
                           <span><AlertTriangle size={12} className="inline mr-1"/> {cName} triggered a strike. Total: {ev.details?.strike_count}</span>
+                        ) : ev.event_type === 'submission_completed' ? (
+                          <span><Play size={12} className="inline mr-1"/> {cName} {ev.details?.is_malpractice ? 'was terminated for malpractice.' : 'submitted the assessment.'}</span>
                         ) : (
                           <span><Play size={12} className="inline mr-1"/> {cName} started the assessment.</span>
                         )}

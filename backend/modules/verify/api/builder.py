@@ -18,10 +18,17 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from backend.core.database import DATA_DIR
 from backend.core.dependencies import get_current_user, require_permission
-from backend.core.permissions import P
+from backend.core.permissions import P, _get_user_roles, _is_platform_admin
 from backend.common.services.ai.agents import AIAgents
 from backend.modules.verify.services.assessment_service import AssessmentService
 from backend.modules.verify.services.submission_service import SubmissionService
+from backend.modules.verify.services.url_import_utils import (
+    extract_leetcode_slug,
+    extract_plain_text_from_html,
+    fetch_leetcode_question_data,
+    leetcode_payload_to_question,
+    safe_fetch_html,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/verify/builder", tags=["Verify - Builder"])
@@ -37,35 +44,6 @@ try:
     _HAS_S3 = True
 except ImportError:
     _HAS_S3 = False
-
-# ---------------------------------------------------------------------------
-# LeetCode import helpers
-# ---------------------------------------------------------------------------
-LEETCODE_HEADERS = {
-    "User-Agent": "Mozilla/5.0",
-    "Content-Type": "application/json",
-    "Referer": "https://leetcode.com/",
-}
-
-async def _fetch_leetcode(title_slug: str) -> dict:
-    import httpx
-    import re
-    query = """query questionData($titleSlug: String!) {
-        question(titleSlug: $titleSlug) {
-            title content topicTags { name }
-            codeSnippets { langSlug code }
-            exampleTestcases sampleTestCase
-        }
-    }"""
-    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-        resp = await client.post(
-            "https://leetcode.com/graphql",
-            json={"operationName": "questionData", "variables": {"titleSlug": title_slug}, "query": query},
-            headers=LEETCODE_HEADERS,
-        )
-        if resp.status_code != 200:
-            return {}
-        return resp.json().get("data", {}).get("question", {}) or {}
 
 def get_assessment_service(current_user: dict = Depends(get_current_user)) -> AssessmentService:
     return AssessmentService(tenant_id=current_user.get("tenant_id", "public"))
@@ -140,6 +118,7 @@ class AssessmentCreate(BaseModel):
     pass_score: float = 70.0
     shuffle_questions: bool = False
     show_result_immediately: bool = True
+    is_adaptive: bool = False
     questions: List[QuestionIn] = []
     sections: List[SectionIn] = []
 
@@ -165,6 +144,7 @@ class AssessmentUpdate(BaseModel):
     pass_score: Optional[float] = None
     shuffle_questions: Optional[bool] = None
     show_result_immediately: Optional[bool] = None
+    is_adaptive: Optional[bool] = None
     sections: Optional[List[SectionIn]] = None
     questions: Optional[List[QuestionIn]] = None
 
@@ -201,6 +181,17 @@ class RandomizeBody(BaseModel):
 # 1. POST /assessments — create assessment + questions
 # ---------------------------------------------------------------------------
 
+def _validate_questions_payload(questions: List[QuestionIn]) -> None:
+    for q in questions:
+        if q.question_type == "coding":
+            valid_tc = [tc for tc in q.test_cases if str(tc.get("expected_output") or "").strip()]
+            if len(valid_tc) < 1:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Coding question '{q.question_text[:60]}' requires at least 1 test case with expected_output.",
+                )
+
+
 @router.post("/assessments")
 async def create_assessment(
     body: AssessmentCreate,
@@ -208,14 +199,7 @@ async def create_assessment(
     service: AssessmentService = Depends(get_assessment_service)
 ):
     """Create a new assessment template with questions."""
-    for q in body.questions:
-        if q.question_type == "coding":
-            valid_tc = [tc for tc in q.test_cases if tc.get("expected_output") is not None]
-            if len(valid_tc) < 3:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Coding question '{q.question_text[:60]}' requires at least 3 test cases with expected_output.",
-                )
+    _validate_questions_payload(body.questions)
 
     data = body.dict()
     data["created_by"] = current_user["id"]
@@ -248,53 +232,32 @@ class ProctoringDefaultsBody(BaseModel):
 @router.get("/proctoring-settings")
 def get_proctoring_settings(
     current_user: dict = Depends(require_permission(P.VERIFY_ASSESS_MANAGE)),
+    service: AssessmentService = Depends(get_assessment_service),
 ):
     """Return the tenant's global proctoring defaults."""
-    from backend.core.database import get_db_connection
-    from psycopg2.extras import RealDictCursor
-    tenant_id = current_user.get("tenant_id", "public")
-    conn = get_db_connection()
-    try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute("SELECT settings FROM public.tenants WHERE id = %s", (tenant_id,))
-            row = cur.fetchone()
-            settings = dict(row["settings"]) if row and row["settings"] else {}
-    finally:
-        conn.close()
-    return {"success": True, "data": {"proctoring_defaults": settings.get("proctoring_defaults", {})}}
+    return {"success": True, "data": {"proctoring_defaults": service.get_proctoring_defaults()}}
 
 @router.put("/proctoring-settings")
 def update_proctoring_settings(
     body: ProctoringDefaultsBody,
     current_user: dict = Depends(require_permission(P.VERIFY_ASSESS_MANAGE)),
+    service: AssessmentService = Depends(get_assessment_service),
 ):
     """Persist the tenant's global proctoring defaults."""
-    from backend.core.database import get_db_connection
-    from psycopg2.extras import RealDictCursor
-    import json as _json
-    tenant_id = current_user.get("tenant_id", "public")
-    conn = get_db_connection()
-    try:
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            # Read existing settings first so we don't overwrite unrelated keys
-            cur.execute("SELECT settings FROM public.tenants WHERE id = %s", (tenant_id,))
-            row = cur.fetchone()
-            settings = dict(row["settings"]) if row and row["settings"] else {}
-            settings["proctoring_defaults"] = body.proctoring_defaults
-            cur.execute(
-                "UPDATE public.tenants SET settings = %s WHERE id = %s",
-                (_json.dumps(settings), tenant_id)
-            )
-        conn.commit()
-    finally:
-        conn.close()
+    service.save_proctoring_defaults(body.proctoring_defaults)
     return {"success": True, "message": "Proctoring settings saved."}
 
 
 
 @router.get("/assessments")
 def list_assessments(
-    current_user: dict = Depends(require_permission("verify.assessments.view")),
+    current_user: dict = Depends(require_permission([
+        P.VERIFY_ASSESS_MANAGE,
+        P.VERIFY_ASSESS_ASSIGN,
+        P.VERIFY_RESULTS_VIEW,
+        P.VERIFY_MONITORING_VIEW,
+        P.FORGE_COURSES_MANAGE,
+    ])),
     service: AssessmentService = Depends(get_assessment_service),
 ):
     """List all active assessments for this tenant with question counts."""
@@ -305,78 +268,43 @@ def list_assessments(
 # 3. GET /assessments/{asm_id} — full assessment with questions
 # ---------------------------------------------------------------------------
 
+def _is_verify_manager(current_user: dict) -> bool:
+    if _is_platform_admin(_get_user_roles(current_user)):
+        return True
+    perms = current_user.get("permissions", {})
+    mgmt_keys = (
+        P.VERIFY_ASSESS_MANAGE,
+        P.VERIFY_ASSESS_ASSIGN,
+        P.VERIFY_RESULTS_VIEW,
+        P.VERIFY_RESULTS_MANAGE,
+        P.VERIFY_MONITORING_VIEW,
+    )
+    if isinstance(perms, list):
+        return any(k in perms for k in mgmt_keys)
+    if isinstance(perms, dict):
+        return any(bool(perms.get(k, False)) for k in mgmt_keys)
+    return False
+
+
 @router.get("/assessments/{asm_id}")
 def get_assessment(
     asm_id: int,
     current_user: dict = Depends(get_current_user),
     service: AssessmentService = Depends(get_assessment_service),
 ):
-    asm = service.get_assessment(asm_id)
+    is_manager = _is_verify_manager(current_user)
+    try:
+        asm = service.get_assessment_for_user(asm_id, current_user["id"], is_manager=is_manager)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
     if not asm:
         raise HTTPException(status_code=404, detail="Assessment not found")
-
-    # Merge current user's assignment state so the frontend can restore proctoring
-    # state (strikes, timer, config) without a separate API call.
-    try:
-        from backend.core.database import get_db_connection
-        from psycopg2.extras import RealDictCursor
-        from datetime import datetime, timezone
-
-        conn = get_db_connection()
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(f'SET search_path TO "{current_user.get("tenant_id", "public")}"')
-            cur.execute(
-                """
-                SELECT aa.id AS assignment_id, aa.strike_count, aa.terminated_by_proctor,
-                       aa.proctoring_config, aa.started_at, aa.status, aa.custom_questions
-                FROM assessment_assignments aa
-                WHERE aa.assessment_id = %s AND aa.user_id = %s
-                LIMIT 1
-                """,
-                (asm_id, current_user["id"])
-            )
-            row = cur.fetchone()
-        conn.close()
-
-        if row:
-            started_at = row['started_at']
-            session_already_started = started_at is not None
-
-            time_remaining = None
-            limit_mins = int(asm['time_limit_minutes']) if asm.get('time_limit_minutes') else None
-            if session_already_started and limit_mins and started_at:
-                now = datetime.now(timezone.utc)
-                if started_at.tzinfo is None:
-                    started_at = started_at.replace(tzinfo=timezone.utc)
-                elapsed = (now - started_at).total_seconds()
-                time_remaining = max(0, int(limit_mins * 60 - elapsed))
-
-            # Apply candidate-specific custom questions (variants / shuffle / subset) if present
-            custom_qs = row.get('custom_questions')
-            if custom_qs:
-                if isinstance(custom_qs, str):
-                    try:
-                        custom_qs = json.loads(custom_qs)
-                    except Exception:
-                        custom_qs = None
-                if isinstance(custom_qs, list) and len(custom_qs) > 0:
-                    asm['questions'] = custom_qs
-
-            asm.update({
-                "assignment_id": row['assignment_id'],
-                "strike_count": row['strike_count'] or 0,
-                "terminated_by_proctor": row['terminated_by_proctor'] or False,
-                "proctoring_config": row['proctoring_config'],
-                "session_already_started": session_already_started,
-                "time_remaining_seconds": time_remaining,
-            })
-    except Exception as e:
-        logger.warning("Could not fetch assignment state for assessment %s: %s", asm_id, e)
 
     return {"success": True, "data": asm}
 
 # ---------------------------------------------------------------------------
-# 4. PUT /assessments/{asm_id} — update metadata only
+# 4. PUT /assessments/{asm_id} — update metadata & questions
 # ---------------------------------------------------------------------------
 
 @router.put("/assessments/{asm_id}")
@@ -387,11 +315,12 @@ def update_assessment(
     service: AssessmentService = Depends(get_assessment_service),
 ):
     import json as _json
-    from backend.core.database import get_db_connection
 
-    # Scalar fields that map directly to the assessments table
+    if body.questions is not None:
+        _validate_questions_payload(body.questions)
+
     SCALAR_FIELDS = {"title", "description", "type", "time_limit_minutes", "pass_score",
-                     "shuffle_questions", "show_result_immediately"}
+                     "shuffle_questions", "show_result_immediately", "is_adaptive"}
 
     updates: Dict[str, Any] = {}
     body_data = body.dict(exclude_unset=True)
@@ -403,60 +332,19 @@ def update_assessment(
     if "sections" in body_data and body_data["sections"] is not None:
         updates["sections"] = _json.dumps([s if isinstance(s, dict) else s.dict() for s in body_data["sections"]])
 
-    tenant_id = current_user.get("tenant_id", "public")
-    conn = get_db_connection()
+    questions_payload = None
+    if "questions" in body_data and body_data["questions"] is not None:
+        questions_payload = [q if isinstance(q, dict) else q.dict() for q in body_data["questions"]]
+
     try:
-        with conn.cursor() as cur:
-            cur.execute(f'SET search_path TO "{tenant_id}"')
-
-            # Update scalar columns if any
-            if updates:
-                set_clauses = ", ".join(f"{k} = %s" for k in updates)
-                values = list(updates.values()) + [asm_id]
-                cur.execute(
-                    f"UPDATE assessments SET {set_clauses}, updated_at = CURRENT_TIMESTAMP WHERE id = %s AND is_deleted = FALSE",
-                    values,
-                )
-
-            # Full question replacement when questions list is provided
-            if "questions" in body_data and body_data["questions"] is not None:
-                cur.execute("DELETE FROM assessment_questions WHERE assessment_id = %s", (asm_id,))
-                for q in body_data["questions"]:
-                    qd = q if isinstance(q, dict) else q.dict()
-                    cur.execute('''
-                        INSERT INTO assessment_questions
-                        (assessment_id, question_text, question_type, options, correct_answer,
-                         model_answer, starter_code, test_cases, programming_language,
-                         accepted_file_types, skill_id, marks, order_index, tags, images,
-                         section_id, difficulty)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    ''', (
-                        asm_id,
-                        qd.get("question_text"),
-                        qd.get("question_type"),
-                        _json.dumps(qd.get("options", [])),
-                        qd.get("correct_answer"),
-                        qd.get("model_answer"),
-                        qd.get("starter_code"),
-                        _json.dumps(qd.get("test_cases", [])),
-                        qd.get("programming_language"),
-                        qd.get("accepted_file_types"),
-                        qd.get("skill_id"),
-                        qd.get("marks", 1.0),
-                        qd.get("order_index", 0),
-                        _json.dumps(qd.get("tags", [])),
-                        _json.dumps(qd.get("images", [])),
-                        qd.get("section_id"),
-                        qd.get("difficulty", "medium"),
-                    ))
-
-        conn.commit()
+        updated = service.update_assessment(asm_id, updates, questions=questions_payload)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Assessment not found")
+    except HTTPException:
+        raise
     except Exception as e:
-        conn.rollback()
         logger.exception("Failed to update assessment %s: %s", asm_id, e)
         raise HTTPException(status_code=500, detail="Something went wrong while updating the assessment.")
-    finally:
-        conn.close()
 
     return {"success": True, "message": "Assessment updated"}
 
@@ -581,95 +469,33 @@ async def import_from_url(
     body: ImportURLBody,
     current_user: dict = Depends(require_permission(P.VERIFY_QUESTIONS_MANAGE)),
 ):
-    """Import question(s) from a URL. Supports LeetCode and general web pages."""
-    import re
-    import httpx
-
+    """Import question(s) from a URL. Supports LeetCode and general web pages (SSRF-guarded)."""
     url = body.url.strip()
     questions: List[Dict[str, Any]] = []
 
-    # --- LeetCode ---
-    lc_match = re.search(r"leetcode\.com/problems/([^/]+)", url)
-    if lc_match:
-        title_slug = lc_match.group(1)
-        qdata = await _fetch_leetcode(title_slug)
+    title_slug = extract_leetcode_slug(url)
+    if title_slug:
+        qdata = await fetch_leetcode_question_data(title_slug)
         if not qdata:
             raise HTTPException(status_code=502, detail="Could not fetch problem from LeetCode")
-
-        # Convert HTML to Markdown
-        text = qdata.get("content", "") or ""
-        text = re.sub(r'<strong>(.*?)</strong>', r'**\1**', text, flags=re.DOTALL)
-        text = re.sub(r'<b>(.*?)</b>', r'**\1**', text, flags=re.DOTALL)
-        text = re.sub(r'<em>(.*?)</em>', r'*\1*', text, flags=re.DOTALL)
-        text = re.sub(r'<i>(.*?)</i>', r'*\1*', text, flags=re.DOTALL)
-        text = re.sub(r'<code>(.*?)</code>', r'`\1`', text, flags=re.DOTALL)
-        text = re.sub(r'<pre>(.*?)</pre>', r'```\n\1\n```', text, flags=re.DOTALL)
-        text = re.sub(r'<ul>', r'', text)
-        text = re.sub(r'</ul>', r'', text)
-        text = re.sub(r'<li>(.*?)</li>', r'- \1\n', text, flags=re.DOTALL)
-        text = re.sub(r'<p>(.*?)</p>', r'\1\n\n', text, flags=re.DOTALL)
-        text = re.sub(r'<sup>(.*?)</sup>', r'^\1', text, flags=re.DOTALL)
-        text = re.sub(r'<sub>(.*?)</sub>', r'_\1', text, flags=re.DOTALL)
-        text = re.sub(r'<[^>]+>', '', text)  # strip remaining tags BEFORE unescaping
-        text = text.replace('&nbsp;', ' ').replace('&lt;', '<').replace('&gt;', '>').replace('&quot;', '"').replace('&#39;', "'")
-        content_text = text.strip()
-
-        # Grab Python starter code
-        starter_code = ""
-        for snippet in qdata.get("codeSnippets", []):
-            if snippet.get("langSlug") == "python3":
-                starter_code = snippet.get("code", "")
-                break
-        if not starter_code:
-            snippets = qdata.get("codeSnippets", [])
-            if snippets:
-                starter_code = snippets[0].get("code", "")
-
-        # Build test cases from the Markdown content (Example blocks)
-        tc_matches = re.findall(r'\*\*Input:\*\*(.*?)\n\*\*Output:\*\*(.*?)(?=\n|$)', content_text, re.IGNORECASE)
-        test_cases = []
-        for inp, out in tc_matches:
-            test_cases.append({
-                "input": inp.strip(),
-                "expected_output": out.strip()
-            })
-        
-        while len(test_cases) < 3:
-            test_cases.append({"input": "", "expected_output": ""})
-
-        questions.append({
-            "question_text": f"{qdata.get('title', title_slug)}\n\n{content_text[:3000]}",
-            "question_type": "coding",
-            "options": [],
-            "correct_answer": None,
-            "starter_code": starter_code,
-            "test_cases": test_cases,
-            "programming_language": "python",
-            "marks": 10,
-        })
+        q = leetcode_payload_to_question(qdata, title_slug)
+        while len(q["test_cases"]) < 1:
+            q["test_cases"].append({"input": "", "expected_output": ""})
+        questions.append(q)
     else:
-        # Generic URL: scrape + AI-parse
         try:
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-                resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
-                resp.raise_for_status()
-                html = resp.text
+            html = await safe_fetch_html(url)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Could not fetch URL: {e}")
 
-        try:
-            from bs4 import BeautifulSoup
-            soup = BeautifulSoup(html, "html.parser")
-            for tag in soup(["script", "style", "nav", "footer", "header"]):
-                tag.decompose()
-            page_text = soup.get_text(separator="\n")
-        except Exception:
-            page_text = re.sub(r"<[^>]+>", "", html)
+        page_text = extract_plain_text_from_html(html, max_chars=10000)
 
         ai = AIAgents()
         system_prompt = """You are a question-extraction AI. Parse text scraped from a web page and extract assessment questions.
 Respond ONLY with valid JSON: {"questions": [{"question_text": "", "question_type": "mcq|written|coding", "options": [], "correct_answer": "", "marks": 1}]}"""
-        prompt = f"Extract questions from this webpage content:\n\n{page_text[:10000]}"
+        prompt = f"Extract questions from this webpage content:\n\n{page_text}"
         result = await ai.ai.generate_json(prompt, system_prompt)
         questions = result.get("questions", [])
 
@@ -761,3 +587,38 @@ Respond ONLY with valid JSON: {"questions": [ ...same structure but reworded... 
 
     randomized = result.get("questions", body.questions)
     return {"success": True, "data": randomized, "message": f"{len(randomized)} question(s) randomized"}
+
+
+class BlueprintRequest(BaseModel):
+    title: Optional[str] = None
+    topic: Optional[str] = None
+    job_role_id: Optional[int] = None
+    target_skills: List[str] = []
+    question_types: List[str] = ["mcq", "written", "coding"]
+    total_questions: int = 8
+    difficulty: str = "medium"
+
+
+@router.post("/generate-blueprint")
+async def generate_assessment_blueprint(
+    body: BlueprintRequest,
+    current_user: dict = Depends(require_permission(P.VERIFY_ASSESS_MANAGE)),
+):
+    """AI-generate a multi-section assessment blueprint from a role/topic/skills, reusing Question Bank items first."""
+    from backend.modules.verify.services.verify_ai_service import VerifyAIService
+
+    svc = VerifyAIService(tenant_id=current_user.get("tenant_id", "public"))
+    try:
+        blueprint = await svc.generate_assessment_blueprint(
+            title=body.title,
+            topic=body.topic,
+            job_role_id=body.job_role_id,
+            target_skills=body.target_skills,
+            question_types=body.question_types,
+            total_questions=body.total_questions,
+            difficulty=body.difficulty,
+        )
+        return {"success": True, "data": blueprint}
+    except Exception as exc:
+        logger.exception("Blueprint generation failed: %s", exc)
+        raise HTTPException(status_code=500, detail="AI blueprint generation failed. Please try again.")

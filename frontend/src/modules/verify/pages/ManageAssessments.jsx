@@ -71,6 +71,7 @@ function AssignModal({ assessment, onClose }) {
   const [deadline, setDeadline] = useState('');
   const [generateVariants, setGenerateVariants] = useState(false);
   const [shuffleQuestions, setShuffleQuestions] = useState(false);
+  const [allowRetake, setAllowRetake] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -80,14 +81,7 @@ function AssignModal({ assessment, onClose }) {
         const d = await r.json();
         if (r.ok) {
           const list = Array.isArray(d.data) ? d.data : [];
-          const processed = list.map(u => {
-            const isExempt = (u.username || '').toLowerCase() === 'cluxssy25@gmail.com' || (u.email || '').toLowerCase() === 'cluxssy25@gmail.com';
-            return {
-              ...u,
-              is_assigned: isExempt ? false : !!u.is_assigned
-            };
-          });
-          setUsers(processed);
+          setUsers(list.map(u => ({ ...u, is_assigned: !!u.is_assigned })));
         } else {
           toast.error(extractErrorMessage(d?.detail, 'Failed to fetch users'));
         }
@@ -153,11 +147,9 @@ function AssignModal({ assessment, onClose }) {
       return toast.error('Please select at least one question or switch back to all questions.');
     }
 
-    // Filter out any accidentally selected already-assigned users (exempt cluxssy25@gmail.com)
     const validCandidateIds = selectedIds.filter(id => {
       const u = users.find(user => user.id === id);
-      const isExempt = (u?.username || '').toLowerCase() === 'cluxssy25@gmail.com' || (u?.email || '').toLowerCase() === 'cluxssy25@gmail.com';
-      return u && (!u.is_assigned || isExempt);
+      return u && (!u.is_assigned || allowRetake);
     });
 
     if (validCandidateIds.length === 0) {
@@ -191,7 +183,8 @@ function AssignModal({ assessment, onClose }) {
           question_ids: qIds,
           shuffle_questions: shuffleQuestions,
           proctoring_strictness: effectiveStrictness,
-          proctoring_config: config
+          proctoring_config: config,
+          allow_retake: allowRetake
         }),
       });
       const d = await r.json();
@@ -209,14 +202,12 @@ function AssignModal({ assessment, onClose }) {
   };
 
   const toggleUser = (u) => {
-    const isExempt = (u.username || '').toLowerCase() === 'cluxssy25@gmail.com' || (u.email || '').toLowerCase() === 'cluxssy25@gmail.com';
-    if (u.is_assigned && !isExempt) return; // Block re-assignment
+    if (u.is_assigned && !allowRetake) return; // Block re-assignment unless explicit retake enabled
     setSelectedIds(prev => prev.includes(u.id) ? prev.filter(uid => uid !== u.id) : [...prev, u.id]);
   };
 
   const selectAllUsers = () => {
-    // Only select unassigned candidates
-    const assignable = filteredUsers.filter(u => !u.is_assigned);
+    const assignable = filteredUsers.filter(u => !u.is_assigned || allowRetake);
     setSelectedIds(assignable.map(u => u.id));
   };
 
@@ -339,9 +330,22 @@ function AssignModal({ assessment, onClose }) {
               </div>
 
               {alreadyAssignedUsersCount > 0 && (
-                <div className="flex items-center gap-1.5 p-2 rounded-xl bg-amber-50/90 border border-amber-200/80 text-[10px] font-semibold text-amber-800">
-                  <AlertTriangle size={12} className="shrink-0 text-amber-600" />
-                  <span>{alreadyAssignedUsersCount} candidate{alreadyAssignedUsersCount === 1 ? ' is' : 's are'} already assigned and locked from re-assignment.</span>
+                <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-amber-50/90 border border-amber-200/80 text-[10px] font-semibold text-amber-800">
+                  <div className="flex items-center gap-1.5">
+                    <AlertTriangle size={12} className="shrink-0 text-amber-600" />
+                    <span>
+                      {alreadyAssignedUsersCount} candidate{alreadyAssignedUsersCount === 1 ? ' is' : 's are'} already assigned{allowRetake ? ' (retake reset enabled)' : ''}.
+                    </span>
+                  </div>
+                  <label className="flex items-center gap-1.5 cursor-pointer shrink-0 text-purple-700 font-bold">
+                    <input
+                      type="checkbox"
+                      checked={allowRetake}
+                      onChange={e => setAllowRetake(e.target.checked)}
+                      className="w-3.5 h-3.5 rounded text-purple-600 focus:ring-purple-500"
+                    />
+                    Allow Retake
+                  </label>
                 </div>
               )}
 
@@ -368,14 +372,14 @@ function AssignModal({ assessment, onClose }) {
                 ) : (
                   filteredUsers.map((u, idx) => {
                     const isSelected = selectedIds.includes(u.id);
-                    const isAssigned = !!u.is_assigned;
+                    const isLockedAssigned = !!u.is_assigned && !allowRetake;
                     const initial = (u.username || 'U')[0].toUpperCase();
                     return (
                       <div 
                         key={`assign-user-${u.id}-${idx}`} 
-                        onClick={() => !isAssigned && toggleUser(u)}
+                        onClick={() => !isLockedAssigned && toggleUser(u)}
                         className={`flex items-center gap-2.5 p-2 rounded-xl transition-all border ${
-                          isAssigned
+                          isLockedAssigned
                             ? 'bg-gray-100/70 border-gray-200 cursor-not-allowed opacity-60 text-gray-500'
                             : isSelected 
                               ? 'bg-purple-50/90 border-purple-200 text-purple-900 shadow-xs cursor-pointer' 
@@ -384,15 +388,15 @@ function AssignModal({ assessment, onClose }) {
                       >
                         <input 
                           type="checkbox" 
-                          disabled={isAssigned}
+                          disabled={isLockedAssigned}
                           className={`w-4 h-4 rounded border-gray-300 ${
-                            isAssigned ? 'cursor-not-allowed text-gray-300' : 'text-purple-600 focus:ring-purple-500 cursor-pointer'
+                            isLockedAssigned ? 'cursor-not-allowed text-gray-300' : 'text-purple-600 focus:ring-purple-500 cursor-pointer'
                           }`}
-                          checked={isSelected && !isAssigned}
+                          checked={isSelected && !isLockedAssigned}
                           onChange={() => {}} // handled by parent onClick
                         />
                         <div className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold ${
-                          isAssigned ? 'bg-gray-200 text-gray-500' :
+                          isLockedAssigned ? 'bg-gray-200 text-gray-500' :
                           isSelected ? 'bg-purple-600 text-white' : 'bg-gray-100 text-gray-600'
                         }`}>
                           {initial}
@@ -400,9 +404,9 @@ function AssignModal({ assessment, onClose }) {
                         <div className="flex flex-col min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-xs font-semibold truncate">{u.username}</span>
-                            {isAssigned && (
+                            {u.is_assigned && (
                               <span className="px-1.5 py-0.2 rounded bg-gray-200 text-gray-700 text-[9px] font-bold flex items-center gap-0.5">
-                                <Lock size={9} /> Assigned ({u.assignment_status || 'Active'})
+                                <Lock size={9} /> {allowRetake ? `Reset (${u.assignment_status || 'Active'})` : `Assigned (${u.assignment_status || 'Active'})`}
                               </span>
                             )}
                           </div>

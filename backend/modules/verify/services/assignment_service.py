@@ -78,27 +78,22 @@ class AssignmentService:
             return user_questions
 
     async def assign_assessment(
-        self, asm_id: int, user_ids: List[int], assigned_by: int, 
+        self, asm_id: int, user_ids: List[int], assigned_by: int,
         deadline: Optional[str] = None, generate_variants: bool = False,
         question_ids: Optional[List[int]] = None, shuffle_questions: bool = False,
-        proctoring_strictness: Optional[str] = None, proctoring_config: Optional[Dict[str, Any]] = None
+        proctoring_strictness: Optional[str] = None, proctoring_config: Optional[Dict[str, Any]] = None,
+        allow_retake: bool = False,
     ) -> int:
-        """Assign users to an assessment, blocking already-assigned candidates from re-assignment."""
-        # Check if assessment exists
+        """Assign users to an assessment. Blocks already-assigned candidates unless allow_retake=True."""
         asm = self.assessment_repo.get_assessment_by_id(asm_id)
         if not asm:
             raise ValueError("Assessment not found")
 
-        # Block re-assignment: partition into new vs already assigned (exempt cluxssy25@gmail.com)
         already_assigned = []
         new_uids = []
         for uid in user_ids:
-            u_info = self.repo.get_user_info(uid)
-            email = (u_info.get("email") or "").lower() if u_info else ""
-            is_exempt = email == "cluxssy25@gmail.com"
-
             existing = self.repo.get_assignment(asm_id, uid)
-            if existing and not is_exempt:
+            if existing and not allow_retake:
                 already_assigned.append(uid)
             else:
                 new_uids.append(uid)

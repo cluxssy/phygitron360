@@ -4,9 +4,18 @@ from psycopg2.pool import ThreadedConnectionPool
 import json
 import logging
 import os
+import re
 from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
+
+
+def validate_schema_name(schema_name: str) -> str:
+    """Validate and return a safe PostgreSQL schema identifier."""
+    cleaned = (schema_name or "public").strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", cleaned):
+        raise ValueError(f"Invalid schema name: {schema_name!r}")
+    return cleaned
 
 # Register JSONB adapter globally
 register_default_jsonb()
@@ -983,27 +992,44 @@ def create_tables(schema_name='public'):
         cur.execute("CREATE INDEX IF NOT EXISTS idx_fcr_status ON forge_course_requests(status)")
 
 
-        # Alter Verify Tables for new features
+        # Alter Verify Tables (consolidated, idempotent)
         cur.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS shuffle_questions BOOLEAN DEFAULT FALSE")
         cur.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS show_result_immediately BOOLEAN DEFAULT TRUE")
         cur.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS type VARCHAR(20) DEFAULT 'mixed'")
+        cur.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE")
+        cur.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS org_id INTEGER")
+        cur.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS sections JSONB DEFAULT '[]'::jsonb")
+        cur.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS is_adaptive BOOLEAN DEFAULT FALSE")
 
         cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS strike_count INTEGER DEFAULT 0")
         cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS terminated_by_proctor BOOLEAN DEFAULT FALSE")
         cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS custom_questions JSONB")
         cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ")
-        # Proctoring config (strictness + feature toggles) stored per assignment
         cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS proctoring_config JSONB")
-        # Resume count — incremented each time a candidate reopens a started test
         cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS resume_count INTEGER DEFAULT 0")
 
         cur.execute("ALTER TABLE assessment_results ADD COLUMN IF NOT EXISTS is_malpractice BOOLEAN DEFAULT FALSE")
         cur.execute("ALTER TABLE assessment_results ADD COLUMN IF NOT EXISTS weak_skill_ids JSONB DEFAULT '[]'::jsonb")
         cur.execute("ALTER TABLE assessment_results ADD COLUMN IF NOT EXISTS scores_per_question JSONB")
         cur.execute("ALTER TABLE assessment_results ADD COLUMN IF NOT EXISTS proctoring_flags JSONB DEFAULT '[]'::jsonb")
+        cur.execute("ALTER TABLE assessment_results ADD COLUMN IF NOT EXISTS assignment_id INTEGER REFERENCES assessment_assignments(id) ON DELETE SET NULL")
 
+        cur.execute("ALTER TABLE assessment_questions ADD COLUMN IF NOT EXISTS section_id TEXT")
+        cur.execute("ALTER TABLE assessment_questions ADD COLUMN IF NOT EXISTS difficulty TEXT DEFAULT 'medium'")
+        cur.execute("ALTER TABLE assessment_questions ADD COLUMN IF NOT EXISTS parent_id INTEGER")
         cur.execute("ALTER TABLE assessment_questions ADD COLUMN IF NOT EXISTS tags JSONB DEFAULT '[]'::jsonb")
         cur.execute("ALTER TABLE assessment_questions ADD COLUMN IF NOT EXISTS images JSONB DEFAULT '[]'::jsonb")
+
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_assessment_results_asm_user ON assessment_results(assessment_id, user_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_assessment_results_assignment_id ON assessment_results(assignment_id)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_assessment_assignments_user ON assessment_assignments(user_id, assessment_id)")
+
+        # Seed employee verify module access non-destructively (respects existing admin overrides)
+        cur.execute("""
+            INSERT INTO role_permissions (role, permission, is_allowed)
+            VALUES ('employee', 'module.verify.access', 1)
+            ON CONFLICT (role, permission) DO NOTHING
+        """)
 
         # Proctoring strikes — individual strike log (survives page reloads, tracks reason)
         cur.execute('''
@@ -1668,16 +1694,6 @@ def create_tables(schema_name='public'):
 
         # --- Verify Module Extensions ---
 
-        # Enrich assessments table for verify module
-        cur.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE")
-        cur.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS org_id INTEGER")
-
-        # Update assessment_results for malpractice detection
-        cur.execute("ALTER TABLE assessment_results ADD COLUMN IF NOT EXISTS is_malpractice BOOLEAN DEFAULT FALSE")
-
-        # Add custom_questions to assignments for AI variant support
-        cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS custom_questions JSONB")
-
         # Assessment queries (candidate disputes)
         cur.execute('''
             CREATE TABLE IF NOT EXISTS assessment_queries (
@@ -1762,12 +1778,6 @@ def create_tables(schema_name='public'):
         cur.execute("CREATE INDEX IF NOT EXISTS idx_leaves_status ON leaves(status, start_date)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_attendance_date_status ON attendance(date, status)")
 
-        cur.execute("ALTER TABLE assessments ADD COLUMN IF NOT EXISTS sections JSONB DEFAULT '[]'::jsonb")
-        cur.execute("ALTER TABLE assessment_questions ADD COLUMN IF NOT EXISTS section_id TEXT")
-        cur.execute("ALTER TABLE assessment_questions ADD COLUMN IF NOT EXISTS difficulty TEXT DEFAULT 'medium'")
-        cur.execute("ALTER TABLE assessment_questions ADD COLUMN IF NOT EXISTS parent_id INTEGER")
-        cur.execute("ALTER TABLE assessment_questions ADD COLUMN IF NOT EXISTS tags JSONB")
-        cur.execute("ALTER TABLE assessment_questions ADD COLUMN IF NOT EXISTS images JSONB")
         cur.execute("ALTER TABLE bulk_upload_jobs ADD COLUMN IF NOT EXISTS override_date TEXT")
         cur.execute("ALTER TABLE bulk_upload_jobs ADD COLUMN IF NOT EXISTS folder_id INTEGER REFERENCES resume_folders(id) ON DELETE SET NULL")
         cur.execute("ALTER TABLE bulk_upload_jobs ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT '{}'::text[]")

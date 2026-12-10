@@ -13,6 +13,13 @@ from pydantic import BaseModel
 from backend.core.dependencies import get_current_user, require_permission
 from backend.core.permissions import P
 from backend.modules.verify.services.question_bank_service import QuestionBankService
+from backend.modules.verify.services.url_import_utils import (
+    extract_leetcode_slug,
+    extract_plain_text_from_html,
+    fetch_leetcode_question_data,
+    leetcode_payload_to_question,
+    safe_fetch_html,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/verify/question-bank", tags=["Verify - Question Bank"])
@@ -108,110 +115,39 @@ async def import_url(
     current_user: dict = Depends(require_permission(P.VERIFY_QUESTIONS_MANAGE)),
     service: QuestionBankService = Depends(get_qb_service)
 ):
-    """Extract questions from a URL (supports LeetCode, HackerRank, and generic pages).
+    """Extract questions from a URL (SSRF-guarded; supports LeetCode and generic pages).
     Returns extracted questions for review — does NOT save automatically."""
-    import re, httpx
     url = body.url.strip()
     questions: List[Dict[str, Any]] = []
 
-    # LeetCode direct API
-    lc_match = re.search(r"leetcode\.com/problems/([^/]+)", url)
-    if lc_match:
-        title_slug = lc_match.group(1)
-        query = """query questionData($titleSlug: String!) {
-            question(titleSlug: $titleSlug) {
-                title content difficulty
-                codeSnippets { langSlug code }
-                exampleTestcases sampleTestCase
-            }
-        }"""
+    title_slug = extract_leetcode_slug(url)
+    if title_slug:
         try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(
-                    "https://leetcode.com/graphql",
-                    json={"operationName": "questionData", "variables": {"titleSlug": title_slug}, "query": query},
-                    headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"},
-                )
-                qdata = resp.json().get("data", {}).get("question", {}) or {}
+            qdata = await fetch_leetcode_question_data(title_slug)
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Could not fetch from LeetCode: {e}")
 
         if not qdata:
             raise HTTPException(status_code=502, detail="LeetCode problem not found")
 
-        # Convert HTML to Markdown
-        text = qdata.get("content", "") or ""
-        text = re.sub(r'<strong>(.*?)</strong>', r'**\1**', text, flags=re.DOTALL)
-        text = re.sub(r'<b>(.*?)</b>', r'**\1**', text, flags=re.DOTALL)
-        text = re.sub(r'<em>(.*?)</em>', r'*\1*', text, flags=re.DOTALL)
-        text = re.sub(r'<i>(.*?)</i>', r'*\1*', text, flags=re.DOTALL)
-        text = re.sub(r'<code>(.*?)</code>', r'`\1`', text, flags=re.DOTALL)
-        text = re.sub(r'<pre>(.*?)</pre>', r'```\n\1\n```', text, flags=re.DOTALL)
-        text = re.sub(r'<ul>', r'', text)
-        text = re.sub(r'</ul>', r'', text)
-        text = re.sub(r'<li>(.*?)</li>', r'- \1\n', text, flags=re.DOTALL)
-        text = re.sub(r'<p>(.*?)</p>', r'\1\n\n', text, flags=re.DOTALL)
-        text = re.sub(r'<sup>(.*?)</sup>', r'^\1', text, flags=re.DOTALL)
-        text = re.sub(r'<sub>(.*?)</sub>', r'_\1', text, flags=re.DOTALL)
-        text = re.sub(r'<[^>]+>', '', text)  # strip remaining tags BEFORE unescaping
-        text = text.replace('&nbsp;', ' ').replace('&lt;', '<').replace('&gt;', '>').replace('&quot;', '"').replace('&#39;', "'")
-        content_text = text.strip()
-
-        starter_code = next(
-            (s["code"] for s in qdata.get("codeSnippets", []) if s.get("langSlug") == "python3"),
-            (qdata.get("codeSnippets") or [{}])[0].get("code", "")
-        )
-        
-        # Build test cases from the Markdown content (Example blocks)
-        tc_matches = re.findall(r'\*\*Input:\*\*(.*?)\n\*\*Output:\*\*(.*?)(?=\n|$)', content_text, re.IGNORECASE)
-        test_cases = []
-        for inp, out in tc_matches:
-            test_cases.append({
-                "input": inp.strip(),
-                "expected_output": out.strip()
-            })
-            
-        while len(test_cases) < 3:
-            test_cases.append({"input": "", "expected_output": ""})
-
-        questions = [{
-            "question_text": f"{qdata.get('title', title_slug)}\n\n{content_text[:3000]}",
-            "question_type": "coding",
-            "options": [],
-            "correct_answer": None,
-            "starter_code": starter_code,
-            "test_cases": test_cases,
-            "programming_language": "python",
-            "marks": 10,
-            "tags": body.tags or [],
-            "topic": body.topic,
-            "difficulty": (qdata.get("difficulty") or "medium").lower(),
-        }]
+        q = leetcode_payload_to_question(qdata, title_slug, tags=body.tags, topic=body.topic)
+        questions = [q]
     else:
-        # Generic URL scrape + AI
         try:
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-                resp = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
-                resp.raise_for_status()
-                html = resp.text
+            html = await safe_fetch_html(url)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Could not fetch URL: {e}")
 
-        try:
-            from bs4 import BeautifulSoup
-            soup = BeautifulSoup(html, "html.parser")
-            for tag in soup(["script", "style", "nav", "footer", "header"]):
-                tag.decompose()
-            page_text = soup.get_text(separator="\n")
-        except Exception:
-            page_text = re.sub(r"<[^>]+>", "", html)
+        page_text = extract_plain_text_from_html(html, max_chars=10000)
 
         from backend.common.services.ai.agents import AIAgents
         ai = AIAgents()
         system_prompt = """You are a question-extraction AI. Parse text scraped from a web page and extract assessment questions.
 Respond ONLY with valid JSON: {"questions": [{"question_text": "", "question_type": "mcq|written|coding", "options": [], "correct_answer": "", "marks": 1}]}"""
         result = await ai.ai.generate_json(
-            f"Extract questions from this webpage:\n\n{page_text[:10000]}", system_prompt
+            f"Extract questions from this webpage:\n\n{page_text}", system_prompt
         )
         questions = result.get("questions", [])
         for q in questions:

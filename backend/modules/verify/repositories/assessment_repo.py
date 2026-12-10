@@ -20,8 +20,8 @@ class AssessmentRepository:
                 cur.execute('''
                     INSERT INTO assessments 
                     (title, description, type, time_limit_minutes, pass_score, 
-                     shuffle_questions, show_result_immediately, created_by, status, is_deleted, org_id, sections)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     shuffle_questions, show_result_immediately, is_adaptive, created_by, status, is_deleted, org_id, sections)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     RETURNING id
                 ''', (
                     data.get("title"),
@@ -31,6 +31,7 @@ class AssessmentRepository:
                     data.get("pass_score", 70.0),
                     data.get("shuffle_questions", False),
                     data.get("show_result_immediately", True),
+                    bool(data.get("is_adaptive", False)),
                     data.get("created_by"),
                     data.get("status", "draft"),
                     False,
@@ -134,21 +135,58 @@ class AssessmentRepository:
         finally:
             conn.close()
 
-    def update_assessment(self, asm_id: int, updates: Dict[str, Any]) -> bool:
-        if not updates:
-            return True
+    def update_assessment(self, asm_id: int, updates: Dict[str, Any], questions: Optional[List[Dict[str, Any]]] = None) -> bool:
         conn = get_db_connection()
         try:
             with conn.cursor() as cur:
                 self._set_search_path(cur)
-                set_clauses = ", ".join(f"{k} = %s" for k in updates)
-                values = list(updates.values()) + [asm_id]
-                cur.execute(
-                    f"UPDATE assessments SET {set_clauses}, updated_at = CURRENT_TIMESTAMP WHERE id = %s AND is_deleted = FALSE",
-                    values,
-                )
+                if updates:
+                    set_clauses = ", ".join(f"{k} = %s" for k in updates)
+                    values = list(updates.values()) + [asm_id]
+                    cur.execute(
+                        f"UPDATE assessments SET {set_clauses}, updated_at = CURRENT_TIMESTAMP WHERE id = %s AND is_deleted = FALSE",
+                        values,
+                    )
+                    if cur.rowcount == 0:
+                        conn.rollback()
+                        return False
+                else:
+                    cur.execute("SELECT 1 FROM assessments WHERE id = %s AND is_deleted = FALSE", (asm_id,))
+                    if not cur.fetchone():
+                        return False
+
+                if questions is not None:
+                    cur.execute("DELETE FROM assessment_questions WHERE assessment_id = %s", (asm_id,))
+                    for idx, qd in enumerate(questions):
+                        cur.execute('''
+                            INSERT INTO assessment_questions
+                            (assessment_id, question_text, question_type, options, correct_answer,
+                             model_answer, starter_code, test_cases, programming_language,
+                             accepted_file_types, skill_id, marks, order_index, tags, images,
+                             section_id, difficulty)
+                            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        ''', (
+                            asm_id,
+                            qd.get("question_text"),
+                            qd.get("question_type"),
+                            json.dumps(qd.get("options", [])),
+                            qd.get("correct_answer"),
+                            qd.get("model_answer"),
+                            qd.get("starter_code"),
+                            json.dumps(qd.get("test_cases", [])),
+                            qd.get("programming_language"),
+                            qd.get("accepted_file_types"),
+                            qd.get("skill_id"),
+                            qd.get("marks", 1.0),
+                            qd.get("order_index", idx),
+                            json.dumps(qd.get("tags", [])),
+                            json.dumps(qd.get("images", [])),
+                            qd.get("section_id"),
+                            qd.get("difficulty", "medium"),
+                        ))
+
                 conn.commit()
-                return cur.rowcount > 0
+                return True
         finally:
             conn.close()
 
@@ -177,19 +215,51 @@ class AssessmentRepository:
         finally:
             conn.close()
 
-    def get_assignment_status(self, user_id: int, assessment_id: int) -> Optional[Dict[str, Any]]:
+    def get_candidate_assignment_state(self, asm_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         conn = get_db_connection()
         try:
-            with conn.cursor() as cur:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 self._set_search_path(cur)
-                cur.execute('''
-                    INSERT INTO assessment_assignments (assessment_id, user_id, assigned_by, deadline)
-                    VALUES (%s, %s, %s, %s)
-                    RETURNING id
-                ''', (assessment_id, user_id, assigned_by, deadline))
-                asm_id = cur.fetchone()[0]
+                cur.execute(
+                    """
+                    SELECT aa.id AS assignment_id, aa.strike_count, aa.terminated_by_proctor,
+                           aa.proctoring_config, aa.started_at, aa.status, aa.deadline,
+                           aa.custom_questions
+                    FROM assessment_assignments aa
+                    WHERE aa.assessment_id = %s AND aa.user_id = %s
+                    LIMIT 1
+                    """,
+                    (asm_id, user_id),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def get_proctoring_defaults(self) -> Dict[str, Any]:
+        conn = get_db_connection()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT settings FROM public.tenants WHERE id = %s", (self.tenant_id,))
+                row = cur.fetchone()
+                settings = dict(row["settings"]) if row and row.get("settings") else {}
+                return settings.get("proctoring_defaults", {})
+        finally:
+            conn.close()
+
+    def save_proctoring_defaults(self, proctoring_defaults: Dict[str, Any]) -> None:
+        conn = get_db_connection()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT settings FROM public.tenants WHERE id = %s", (self.tenant_id,))
+                row = cur.fetchone()
+                settings = dict(row["settings"]) if row and row.get("settings") else {}
+                settings["proctoring_defaults"] = proctoring_defaults
+                cur.execute(
+                    "UPDATE public.tenants SET settings = %s WHERE id = %s",
+                    (json.dumps(settings), self.tenant_id),
+                )
                 conn.commit()
-                return asm_id
         finally:
             conn.close()
 

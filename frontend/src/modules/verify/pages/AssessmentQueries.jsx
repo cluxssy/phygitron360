@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   MessageSquare, CheckCircle, Clock, AlertCircle, Search,
   RefreshCw, ChevronRight, X, Send, User, Award, Shield,
-  ExternalLink, Filter, HelpCircle, CornerDownRight, Check
+  ExternalLink, Filter, HelpCircle, CornerDownRight, Check, Wand2
 } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import { useNavigate } from 'react-router-dom';
@@ -36,6 +36,7 @@ export default function AssessmentQueries() {
   const [selectedQuery, setSelectedQuery] = useState(null);
   const [responseText, setResponseText] = useState('');
   const [updating, setUpdating] = useState(false);
+  const [draftingAi, setDraftingAi] = useState(false);
 
   const fetchQueries = useCallback(async () => {
     setLoading(true);
@@ -398,9 +399,35 @@ export default function AssessmentQueries() {
 
             {/* HR Response & Actions */}
             <div className="space-y-3 pt-2 border-t border-gray-100">
-              <label className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center justify-between">
+              <label className="text-xs font-bold text-gray-700 uppercase tracking-wider flex items-center justify-between gap-2">
                 <span>HR Resolution / Response Note</span>
-                <span className="text-[10px] font-normal text-gray-400">Visible to candidate in their results</span>
+                <button
+                  type="button"
+                  disabled={draftingAi}
+                  onClick={async () => {
+                    setDraftingAi(true);
+                    try {
+                      const r = await fetch(`/api/verify/queries/${selectedQuery.id}/ai-draft`, {
+                        method: 'POST',
+                        credentials: 'include',
+                      });
+                      const d = await r.json().catch(() => ({}));
+                      if (r.ok && d.success && d.data?.draft_response) {
+                        setResponseText(d.data.draft_response);
+                        toast.success('AI draft generated — review before saving.');
+                      } else {
+                        toast.error(d.detail || 'Could not draft AI response');
+                      }
+                    } catch (_) {
+                      toast.error('Failed to generate AI draft');
+                    } finally {
+                      setDraftingAi(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-purple-50 text-purple-700 border border-purple-200 text-[11px] font-semibold hover:bg-purple-100 transition-colors disabled:opacity-50 normal-case"
+                >
+                  <Wand2 size={12} /> {draftingAi ? 'Drafting...' : 'AI Draft Reply'}
+                </button>
               </label>
               
               <textarea

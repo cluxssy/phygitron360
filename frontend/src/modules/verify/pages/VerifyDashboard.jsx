@@ -32,16 +32,17 @@ export default function VerifyDashboard() {
   const { setShowNotifications } = useNotifications();
   const params = new URLSearchParams(location.search);
   
-  // PBAC capability checks
-  const canViewAssessments   = hasPermission(P.VERIFY_ASSESS_VIEW);
+  // PBAC capability checks (verify.assessments.view is personal test-taking only)
   const canManageAssessments = hasPermission(P.VERIFY_ASSESS_MANAGE);
-  const canViewQuestions     = hasPermission(P.VERIFY_QUESTIONS_VIEW);
-  const canViewResults       = hasPermission(P.VERIFY_RESULTS_VIEW);
+  const canAssignAssessments = hasPermission(P.VERIFY_ASSESS_ASSIGN);
+  const canViewQuestions     = hasPermission(P.VERIFY_QUESTIONS_VIEW) || hasPermission(P.VERIFY_QUESTIONS_MANAGE);
+  const canViewResults       = hasPermission(P.VERIFY_RESULTS_VIEW) || hasPermission(P.VERIFY_RESULTS_MANAGE);
   const canViewMonitoring    = hasPermission(P.VERIFY_MONITORING_VIEW);
-  const canManageQueries     = hasPermission(P.VERIFY_QUERIES_MANAGE) || canManageAssessments || canViewAssessments || canViewResults;
+  const canManageQueries     = hasPermission(P.VERIFY_QUERIES_MANAGE) || canManageAssessments || hasPermission(P.VERIFY_RESULTS_MANAGE);
+  const canListAssessments   = canManageAssessments || canAssignAssessments || canViewResults || canViewMonitoring;
 
-  // Management view is available to any user with at least one verify permission
-  const isManagementAvailable = canViewAssessments || canManageAssessments || canViewQuestions || canViewResults || canViewMonitoring || canManageQueries;
+  // Management view is available ONLY to users with at least one management permission
+  const isManagementAvailable = canListAssessments || canViewQuestions || canManageQueries;
 
   // Default to candidate if management view is not available
   const tab = params.get('tab') || (isManagementAvailable ? 'dashboard' : 'candidate');
@@ -80,7 +81,7 @@ export default function VerifyDashboard() {
       case 'builder': return <AssessmentBuilder />;
       case 'take': return <AssessmentTaker />;
       case 'result': return <ResultScreen />;
-      case 'analytics': return <AssessmentAnalytics assessmentId={params.get('id')} />;
+      case 'analytics': return <AssessmentAnalytics assessmentId={params.get('asm_id') || params.get('id')} />;
       case 'bank': return <QuestionBank />;
       case 'live': return <LiveMonitor />;
       case 'candidate': return <CandidateDashboard activeTab="overview" />;
@@ -104,12 +105,12 @@ export default function VerifyDashboard() {
       const fetchHeaderStats = async () => {
         try {
           const promises = [];
-          if (canViewAssessments || canManageAssessments) {
+          if (canListAssessments) {
             promises.push(fetch('/api/verify/builder/assessments', { credentials: 'include' }).then(r => r.json()));
           } else {
             promises.push(Promise.resolve({ data: [] }));
           }
-          if (canManageAssessments) {
+          if (canViewResults) {
             promises.push(fetch('/api/verify/submissions/recent', { credentials: 'include' }).then(r => r.json()));
           } else {
             promises.push(Promise.resolve({ data: [] }));
@@ -216,12 +217,10 @@ export default function VerifyDashboard() {
 
           {verifyView === 'management' && isManagementAvailable && (
             <>
-              {canViewAssessments && (
-                <button className={tab === 'dashboard' ? 'active' : ''} onClick={() => setTab('dashboard')}>
-                  Dashboard
-                </button>
-              )}
-              {canViewAssessments && (
+              <button className={tab === 'dashboard' ? 'active' : ''} onClick={() => setTab('dashboard')}>
+                Dashboard
+              </button>
+              {canListAssessments && (
                 <button className={tab === 'manage' ? 'active' : ''} onClick={() => setTab('manage')}>Manage</button>
               )}
               {canManageAssessments && (
@@ -241,7 +240,7 @@ export default function VerifyDashboard() {
                   <Shield size={13} className="inline mr-1.5" />Proctoring
                 </button>
               )}
-              {canManageQueries && (
+              {(canManageQueries || canViewResults) && (
                 <button className={tab === 'queries' ? 'active' : ''} onClick={() => setTab('queries')}>
                   <MessageSquare size={13} className="inline mr-1.5" />Queries
                 </button>

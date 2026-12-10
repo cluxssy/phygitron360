@@ -30,6 +30,7 @@ class AssignRequest(BaseModel):
     shuffle_questions: bool = False         # Whether to shuffle per user
     proctoring_strictness: Optional[str] = None # 'lenient', 'balanced', 'strict'
     proctoring_config: Optional[Dict[str, Any]] = None # Custom proctoring config dict
+    allow_retake: bool = False              # Explicit admin override to re-assign/reset existing assignment
 
 class RecordStrikeRequest(BaseModel):
     violation_name: str = "proctoring_violation"
@@ -102,9 +103,14 @@ async def assign_assessment(
             shuffle_questions=body.shuffle_questions,
             proctoring_strictness=body.proctoring_strictness,
             proctoring_config=body.proctoring_config,
+            allow_retake=body.allow_retake,
         )
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        msg = str(e)
+        status_code = 404 if "not found" in msg.lower() else 400
+        raise HTTPException(status_code=status_code, detail=msg)
     except Exception as e:
         logger.exception("Failed to assign assessment %s: %s", asm_id, e)
         raise HTTPException(status_code=500, detail="Something went wrong while assigning the assessment. Please try again.")
@@ -143,9 +149,15 @@ async def start_assessment_session(
     Mark the assessment as started. If already started (resume scenario),
     increments resume_count and returns session state without resetting the timer.
     """
-    result = service.start_session(asm_id, current_user["id"])
+    try:
+        result = service.start_session(asm_id, current_user["id"])
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
     if result is None:
-        raise HTTPException(status_code=400, detail="Cannot start session. It may not be assigned to you.")
+        raise HTTPException(status_code=403, detail="Cannot start session. This assessment is not assigned to you.")
 
     # Broadcast to HR live monitor
     asyncio.create_task(notify_live_monitor(asm_id, "session_started", current_user["id"]))
@@ -165,17 +177,108 @@ async def record_proctoring_strike(
 ):
     """
     Increment strike count and persist the violation reason to proctoring_strikes.
-    Will terminate the assignment if is_terminal=True.
+    Server enforces max_strikes from assignment proctoring_config.
     """
-    result = service.record_strike(
-        asm_id=asm_id,
-        user_id=current_user["id"],
-        violation_name=body.violation_name,
-        flag_type=body.flag_type,
-        is_terminal=body.is_terminal,
-    )
+    try:
+        result = service.record_strike(
+            asm_id=asm_id,
+            user_id=current_user["id"],
+            violation_name=body.violation_name,
+            flag_type=body.flag_type,
+            is_terminal=body.is_terminal,
+        )
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
 
     # Broadcast to HR live monitor
     asyncio.create_task(notify_live_monitor(asm_id, "strike_recorded", current_user["id"], result))
 
     return {"success": True, "data": result, "message": "Strike recorded"}
+
+
+class AdaptiveNextRequest(BaseModel):
+    answered_ids: List[int] = []
+    last_question_id: Optional[int] = None
+    last_answer: Any = None
+    current_difficulty: str = "medium"
+
+
+@router.post("/{asm_id}/next-adaptive-question")
+async def get_next_adaptive_question(
+    asm_id: int,
+    body: AdaptiveNextRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Server-side CAT (Computerized Adaptive Testing) selector.
+    Evaluates the candidate's last objective answer (if provided), steps difficulty
+    (easy <-> medium <-> hard), and returns the next sanitized question.
+    """
+    from backend.modules.verify.repositories.assessment_repo import AssessmentRepository
+    from backend.modules.verify.services.assessment_service import sanitize_question_for_candidate
+    from backend.modules.verify.services.assessment_tasks import _check_mcq_match, _parse_multi_correct
+
+    tenant_id = current_user.get("tenant_id", "public")
+    repo = AssessmentRepository(tenant_id=tenant_id)
+    asm = repo.get_assessment_by_id(asm_id)
+    if not asm or (asm.get("status") or "").lower() != "active":
+        raise HTTPException(status_code=403, detail="Assessment is not active.")
+
+    assign_row = repo.get_candidate_assignment_state(asm_id, current_user["id"])
+    if not assign_row or assign_row.get("terminated_by_proctor") or (assign_row.get("status") or "").lower() in (
+        "submitted", "graded", "terminated", "expired"
+    ):
+        raise HTTPException(status_code=403, detail="No active assignment session found.")
+
+    q_pool = asm.get("questions") or []
+    tiers = ["easy", "medium", "hard"]
+    curr_diff = body.current_difficulty.lower() if body.current_difficulty else "medium"
+    if curr_diff not in tiers:
+        curr_diff = "medium"
+    tier_idx = tiers.index(curr_diff)
+
+    if body.last_question_id is not None:
+        last_q = next((q for q in q_pool if q.get("id") == body.last_question_id), None)
+        if last_q:
+            qt = (last_q.get("question_type") or "").lower()
+            was_correct: Optional[bool] = None
+            if qt == "mcq":
+                was_correct = _check_mcq_match(body.last_answer, last_q.get("correct_answer"), last_q.get("options"))
+            elif qt == "mcq_multi":
+                corr = _parse_multi_correct(last_q.get("correct_answer"))
+                cand = body.last_answer if isinstance(body.last_answer, list) else [body.last_answer]
+                cand = [str(x).strip() for x in cand if str(x).strip()]
+                was_correct = len(cand) == len(corr) and len(corr) > 0 and all(
+                    any(_check_mcq_match(ci, cor, last_q.get("options")) for cor in corr) for ci in cand
+                )
+            elif qt == "fill_in":
+                corr = _parse_multi_correct(last_q.get("correct_answer"))
+                was_correct = bool(str(body.last_answer or "").strip()) and any(
+                    str(body.last_answer).strip().lower() == c.lower() for c in corr
+                )
+
+            if was_correct is True and tier_idx < 2:
+                tier_idx += 1
+            elif was_correct is False and tier_idx > 0:
+                tier_idx -= 1
+
+    next_diff = tiers[tier_idx]
+    answered_set = set(body.answered_ids or [])
+    if body.last_question_id is not None:
+        answered_set.add(body.last_question_id)
+
+    remaining = [q for q in q_pool if q.get("id") not in answered_set]
+    if not remaining:
+        return {"success": True, "data": {"done": True, "next_difficulty": next_diff, "question": None}}
+
+    # Prefer matching difficulty, then nearest tier
+    matching = [q for q in remaining if (q.get("difficulty") or "medium").lower() == next_diff]
+    chosen = matching[0] if matching else remaining[0]
+    return {
+        "success": True,
+        "data": {
+            "done": False,
+            "next_difficulty": next_diff,
+            "question": sanitize_question_for_candidate(chosen),
+        },
+    }

@@ -14,11 +14,14 @@ import { P } from '../../../core/permissions';
 
 export default function AssessmentDashboard() {
   const navigate = useNavigate();
-  const { user, hasPermission, hasRole } = useAuth();
-  const canViewAssessments = hasPermission(P.VERIFY_ASSESS_VIEW);
+  const { hasPermission } = useAuth();
   const canManageAssessments = hasPermission(P.VERIFY_ASSESS_MANAGE);
-  // isAdmin: true when user has any view/manage permission (org_admin/manager have these seeded)
-  const isAdmin = canViewAssessments || canManageAssessments;
+  const canAssignAssessments = hasPermission(P.VERIFY_ASSESS_ASSIGN);
+  const canViewResults = hasPermission(P.VERIFY_RESULTS_VIEW) || hasPermission(P.VERIFY_RESULTS_MANAGE);
+  const canViewMonitoring = hasPermission(P.VERIFY_MONITORING_VIEW);
+  const canManageQueries = hasPermission(P.VERIFY_QUERIES_MANAGE);
+  // isAdmin: true only when user holds management/HR verify permissions (NOT personal test-taking verify.assessments.view)
+  const isAdmin = canManageAssessments || canAssignAssessments || canViewResults || canViewMonitoring;
 
   const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState({
@@ -86,7 +89,7 @@ export default function AssessmentDashboard() {
         });
 
         // Try to get pending reviews count from open queries or submissions awaiting evaluation
-        if (canManageAssessments) {
+        if (canManageAssessments || canManageQueries || canViewResults) {
           try {
             const queriesRes = await fetch('/api/verify/queries?status=open', { credentials: 'include' });
             if (queriesRes.ok) {
@@ -101,7 +104,7 @@ export default function AssessmentDashboard() {
         }
 
         // Try to get recent activity from assignments
-        if (canManageAssessments) {
+        if (canManageAssessments || canAssignAssessments) {
           try {
             const assignmentsRes = await fetch('/api/verify/assignments/recent', { credentials: 'include' });
             if (assignmentsRes.ok) {
@@ -147,7 +150,7 @@ export default function AssessmentDashboard() {
 
         results.forEach(r => {
           totalScore += r.score || 0;
-          if (r.status === 'passed' || (r.score >= (r.passing_score || 70))) {
+          if (r.pass_status === true || r.pass_status === 'pass' || r.pass_status === 'passed' || r.passed === true) {
             passed++;
           }
         });
@@ -166,7 +169,7 @@ export default function AssessmentDashboard() {
     } finally {
       setLoading(false);
     }
-  }, [isAdmin, canManageAssessments]);
+  }, [isAdmin, canManageAssessments, canAssignAssessments, canManageQueries, canViewResults]);
 
   useEffect(() => {
     fetchStats();

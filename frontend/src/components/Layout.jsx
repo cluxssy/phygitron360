@@ -180,9 +180,9 @@ function LayoutContent({ children }) {
       icon: Shield,
       perm: 'module.verify.access',
       options: [
-        { label: 'Assessments', icon: Home, search: '?tab=home', default: true },
+        { label: 'Assessments', icon: Home, search: '?tab=dashboard', default: true },
         { label: 'Create Assessment', icon: Cpu, search: '?tab=builder' },
-        { label: 'Results', icon: Activity, search: '?tab=results' },
+        { label: 'Results', icon: Activity, search: '?tab=analytics' },
       ],
     },
     {
