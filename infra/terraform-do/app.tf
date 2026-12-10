@@ -305,7 +305,7 @@ resource "digitalocean_app" "phygitron" {
 
       github {
         repo           = var.github_repo
-        branch         = "dev"
+        branch         = "main"
         deploy_on_push = true
       }
 
