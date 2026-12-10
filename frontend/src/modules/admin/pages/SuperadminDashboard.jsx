@@ -17,6 +17,7 @@ import bellIcon from '../../../assets/bell.png';
 import logoutIcon from '../../../assets/exit.png';
 
 import '../styles/admin.css';
+import AIUsagePanel from './AIUsagePanel';
 
 export default function SuperadminDashboard() {
   const { hasRole, logout, user } = useAuth();
@@ -336,6 +337,7 @@ export default function SuperadminDashboard() {
             { id: 'tenants',  label: 'Organisations' },
             { id: 'demo',     label: 'Demo Archive'  },
             { id: 'license',  label: 'License Lab'   },
+            { id: 'aiusage', label: 'AI Usage' },
           ].map(tab => (
             <button
               key={tab.id}
@@ -414,6 +416,7 @@ export default function SuperadminDashboard() {
             ))}
           </div>
 
+          {activeSideTab === 'aiusage' && <AIUsagePanel />}
           {/* ── TENANTS TAB ── */}
           {activeSideTab === 'tenants' && (
             <div className="section boxed">

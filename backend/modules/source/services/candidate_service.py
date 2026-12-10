@@ -54,7 +54,7 @@ class CandidateService:
         self.repo = CandidateRepository(tenant_id=tenant_id)
         self.skill_repo = SkillRepository(tenant_id=tenant_id)
         self.ai_score_repo = AIScoreRepository(tenant_id=tenant_id)
-        self.ai_agents = AIAgents()
+        self.ai_agents = AIAgents(tenant_id=self.tenant_id)
         
         # Define upload directory
         self.BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
@@ -88,6 +88,13 @@ class CandidateService:
 
     def bulk_tag_candidates(self, candidate_ids: List[int], tags: Optional[List[str]] = None, action: str = "add", manual_tags: Optional[List[str]] = None) -> int:
         invalidate_candidate_caches(self.tenant_id)
+        if action == "clear":
+            count = 0
+            for cid in candidate_ids:
+                self.repo.set_candidate_tags(cid, tags=[], manual_tags=[])
+                count += 1
+            return count
+
         count = 0
         if tags is not None and len(tags) > 0:
             if action == "add":
@@ -175,11 +182,13 @@ class CandidateService:
 
         return final_skills
 
-    async def process_and_save_resume(self, file_content: bytes, filename: str, override_date: Optional[str] = None, folder_id: Optional[int] = None, tags: Optional[List[str]] = None, manual_tags: Optional[List[str]] = None) -> Dict[str, Any]:
+    async def process_and_save_resume(self, file_content: bytes, filename: str, override_date: Optional[str] = None, folder_id: Optional[int] = None, tags: Optional[List[str]] = None, manual_tags: Optional[List[str]] = None, careers_form=None) -> Dict[str, Any]:
         """
         Orchestrates resume upload, text extraction, AI parsing, and database saving.
         """
         import tempfile
+        import asyncio
+        import os
         from backend.common.services.storage_service import save_file_content
         import mimetypes
 
@@ -191,7 +200,7 @@ class CandidateService:
 
         try:
             # 2. Extract Text
-            extracted_text = self._extract_text(tmp_path, ext)
+            extracted_text = await asyncio.to_thread(self._extract_text, tmp_path, ext)
             if not extracted_text.strip():
                 raise ValueError("Could not extract any text from the file.")
         finally:
@@ -207,7 +216,7 @@ class CandidateService:
         file_id = uuid.uuid4().hex[:8]
         save_filename = f"{file_id}_{safe_orig}{ext}"
         
-        final_file_path = save_file_content(
+        final_file_path = await asyncio.to_thread(save_file_content,
             content=file_content,
             filename=save_filename,
             content_type=content_type,
@@ -220,7 +229,7 @@ class CandidateService:
         pre = self.ai_agents.ai.pre_extract_resume(extracted_text)
 
         # 5. Parse with AI Engine (Using advanced AIAgents)
-        ai_result = await self.ai_agents.parse_resume(extracted_text)
+        ai_result = await self.ai_agents.parse_resume(extracted_text[:50000]) or {}
         name = ai_result.get("n") or ai_result.get("name")
         
         # MODIFIED: Use fallback instead of raising error if AI can't parse
@@ -270,7 +279,7 @@ class CandidateService:
             else:
                 experience.append(exp)
 
-        # Map education from restructured format
+        # Map education from restructured format, with deterministic local degree fallback
         raw_education = ai_result.get("edu") or ai_result.get("education", [])
         education = []
         for edu in raw_education:
@@ -284,6 +293,9 @@ class CandidateService:
                 })
             else:
                 education.append(edu)
+        if not education and extracted_text:
+            from backend.modules.source.services.education_filters import extract_education_from_text
+            education = extract_education_from_text(extracted_text)
 
         # Map certifications from restructured format
         raw_certifications = ai_result.get("cert") or ai_result.get("certifications", [])
@@ -337,12 +349,17 @@ class CandidateService:
             "created_at": parsed_override_date
         }
         
+        if careers_form:
+            candidate_data.update(careers_form)
+            candidate_data["intake_source"] = "Careers"
         # We only try to upsert if we actually had a valid email from the AI.
         # If it's a generated unknown email, we force a new record so we don't accidentally overwrite.
         existing = None
         if "unknown_" not in candidate_data["email"]:
-            existing = self.repo.get_candidate_by_email(candidate_data["email"])
+            existing = await asyncio.to_thread(self.repo.get_candidate_by_email, candidate_data["email"])
             
+        if existing and careers_form:
+            raise ValueError("An application with this email already exists. Contact recruitment to update your details.")
         if existing:
             # Update existing candidate with freshly parsed data instead of failing
             candidate_id = existing["id"]
@@ -365,16 +382,16 @@ class CandidateService:
                     seen_m_lower.add(t.strip().lower())
                     merged_man.append(t.strip())
             candidate_data["manual_tags"] = merged_man
-            self.repo.update_candidate(candidate_id, candidate_data)
-            self.repo.log_activity(candidate_id, 'System', 'profile_updated', 'Profile updated via resume re-upload')
+            await asyncio.to_thread(self.repo.update_candidate, candidate_id, candidate_data)
+            await asyncio.to_thread(self.repo.log_activity, candidate_id, 'System', 'profile_updated', 'Profile updated via resume re-upload')
         else:
-            candidate_id = self.repo.create_candidate(candidate_data)
-            self.repo.log_activity(candidate_id, 'System', 'profile_created', 'Profile created and parsed via AI')
+            candidate_id = await asyncio.to_thread(self.repo.create_candidate, candidate_data)
+            await asyncio.to_thread(self.repo.log_activity, candidate_id, 'System', 'profile_created', 'Profile created and parsed via AI')
 
         # Generate True Semantic Search vector embedding (non-blocking / safe)
         try:
             from backend.modules.source.services.candidate_embedding_service import embed_and_save_candidate
-            embed_and_save_candidate(candidate_id, self.tenant_id)
+            await asyncio.to_thread(embed_and_save_candidate, candidate_id, self.tenant_id)
         except Exception as _emb_err:
             logger.warning(f"Semantic embedding generation failed for candidate {candidate_id}: {_emb_err}")
 
@@ -382,7 +399,7 @@ class CandidateService:
         confidence_signals = ai_result.get("cs") or ai_result.get("confidence_signals", [])
         if confidence_signals:
             import json
-            self.ai_score_repo.create_ai_score({
+            await asyncio.to_thread(self.ai_score_repo.create_ai_score, {
                 "entity_type": "candidate",
                 "entity_id": candidate_id,
                 "job_role_id": None,
@@ -528,6 +545,7 @@ class CandidateService:
                                 result = subprocess.run(
                                     cmd, 
                                     capture_output=True, 
+                                    timeout=20,
                                     text=True
                                 )
                                 if result.returncode == 0 and result.stdout.strip():
@@ -735,7 +753,8 @@ class CandidateService:
         manual_tag: Optional[str] = None,
         manual_tags: Optional[List[str]] = None,
         limit: int = 20,
-        offset: int = 0
+        offset: int = 0, education=None, exp_ranges=None, uploaded_from=None, uploaded_until=None, intake_sources=None,
+        upload_years=None, upload_months=None, upload_days=None
     ) -> tuple[List[Dict[str, Any]], int]:
         parsed_query = None
         if search and search.strip():
@@ -745,11 +764,13 @@ class CandidateService:
         candidates, total_count = self.repo.search_candidates(
             pool=pool, location=location, min_exp=min_exp, exp_range=exp_range,
             search=search, sort_by=sort_by, limit=limit, offset=offset, role_id=role_id, upload_time=upload_time,
-            folder_id=folder_id, tag=tag, tags=tags, manual_tag=manual_tag, manual_tags=manual_tags, parsed_query=parsed_query
+            folder_id=folder_id, tag=tag, tags=tags, manual_tag=manual_tag, manual_tags=manual_tags, parsed_query=parsed_query, education=education, exp_ranges=exp_ranges, uploaded_from=uploaded_from, uploaded_until=uploaded_until, intake_sources=intake_sources,
+            upload_years=upload_years, upload_months=upload_months, upload_days=upload_days
         )
 
         req_skills = []
         role_min_exp = 0
+        role = None
         if role_id:
             from backend.modules.source.repositories.job_role_repo import JobRoleRepository
             role_repo = JobRoleRepository(tenant_id=self.tenant_id)
@@ -761,6 +782,13 @@ class CandidateService:
                     description=role.get("description") or ""
                 )
                 role_min_exp = role.get("min_experience") or 0
+
+        scoring_config = None
+        expected_sig = None
+        if role_id is not None:
+            from backend.modules.source.services.source_settings_service import SourceSettingsService, scoring_signature
+            scoring_config = SourceSettingsService(self.tenant_id).get_scoring_config()
+            expected_sig = scoring_signature(scoring_config)
 
         for cand in candidates:
             cand["primary_skills"] = self._parse_skill_list(cand.get("primary_skills"))
@@ -776,13 +804,20 @@ class CandidateService:
                     except Exception:
                         cand["ats_detail"] = {}
 
-                if not cand.get("ats_detail") or "required_score" not in cand["ats_detail"]:
+                if (
+                    not cand.get("ats_detail")
+                    or cand["ats_detail"].get("score_version") != 4
+                    or cand["ats_detail"].get("config_sig") != expected_sig
+                ):
                     flat_skills = cand["structured_skills"]
                     fit = calculate_role_fit(
                         flat_skills,
                         req_skills,
-                        exp_years=int(cand.get("total_experience_years") or 0),
-                        min_exp=role_min_exp
+                        exp_years=float(cand.get("total_experience_years") or 0),
+                        min_exp=role_min_exp,
+                        education_requirements=(role or {}).get("education_requirements"),
+                        candidate_education=cand.get("education"),
+                        scoring_config=scoring_config,
                     )
                     cand["fit_score"] = fit["score"]
                     cand["ats_detail"] = fit
@@ -806,6 +841,8 @@ class CandidateService:
                 cand["critical_score"] = cand["ats_detail"].get("critical_score")
                 cand["required_score"] = cand["ats_detail"].get("required_score")
                 cand["preferred_score"] = cand["ats_detail"].get("preferred_score")
+                cand["education_score"] = cand["ats_detail"].get("education_score")
+                cand["experience_score"] = cand["ats_detail"].get("experience_score")
                 cand["critical_matched"] = cand["ats_detail"].get("critical_matched", 0)
                 cand["critical_total"] = cand["ats_detail"].get("critical_total", 0)
                 cand["required_matched"] = cand["ats_detail"].get("required_matched", 0)
@@ -829,6 +866,8 @@ class CandidateService:
                 cand["critical_score"] = None
                 cand["required_score"] = None
                 cand["preferred_score"] = None
+                cand["education_score"] = None
+                cand["experience_score"] = None
 
         # Only re-sort by ATS scores if the user explicitly chose an ATS score sort mode,
         # and not when performing an active semantic search.
@@ -874,8 +913,8 @@ class CandidateService:
                         fit = calculate_role_fit(
                             flat_skills,
                             req_skills,
-                            exp_years=int(row.get("total_experience_years") or 0),
-                            min_exp=role_min_exp
+                            exp_years=float(row.get("total_experience_years") or 0),
+                            min_exp=role_min_exp, education_requirements=role.get("education_requirements"), candidate_education=(self.repo.get_candidate_by_id(row["id"]) or {}).get("education")
                         )
                         if "insights" not in row:
                             row["insights"] = {}
@@ -911,8 +950,8 @@ class CandidateService:
                 cand["role_fit"] = calculate_role_fit(
                     flat_skills,
                     req_skills,
-                    exp_years=int(cand.get("total_experience_years") or 0),
-                    min_exp=role.get("min_experience") or 0
+                    exp_years=float(cand.get("total_experience_years") or 0),
+                    min_exp=role.get("min_experience") or 0, education_requirements=role.get("education_requirements"), candidate_education=cand.get("education")
                 )
         return cand
 
@@ -1411,7 +1450,7 @@ class CandidateService:
         import asyncio
         import re
 
-        num_workers = int(os.getenv("BULK_PARSE_WORKERS", "3"))
+        num_workers = int(os.getenv("BULK_PARSE_WORKERS", "1"))
         logger.info(f"[BulkWorker] Starting {num_workers} parallel AI parse workers for tenant {self.tenant_id}")
 
         # Shared tenant-wide backoff timestamp across all workers

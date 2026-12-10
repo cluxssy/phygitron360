@@ -7,7 +7,13 @@ from datetime import datetime
 from backend.modules.source.repositories.job_role_repo import JobRoleRepository
 from backend.modules.source.repositories.candidate_repo import CandidateRepository
 from backend.modules.source.repositories.ai_score_repo import AIScoreRepository
-from backend.modules.source.services.ats_engine import normalise_required_skills, calculate_role_fit, compute_resume_ats_score
+from backend.modules.source.services.ats_engine import (
+    normalise_required_skills,
+    merge_and_dedupe_role_skills,
+    promote_critical_skills_from_jd,
+    calculate_role_fit,
+    compute_resume_ats_score,
+)
 from backend.modules.source.services.candidate_service import invalidate_candidate_caches
 from backend.common.services.ai.agents import AIAgents
 from backend.core.email_service_extended import send_invite_email
@@ -20,7 +26,7 @@ class JobService:
         self.repo = JobRoleRepository(tenant_id=tenant_id)
         self.candidate_repo = CandidateRepository(tenant_id=tenant_id)
         self.ai_score_repo = AIScoreRepository(tenant_id=tenant_id)
-        self.ai_agents = AIAgents()
+        self.ai_agents = AIAgents(tenant_id=self.tenant_id)
 
     def get_all_job_roles(self) -> List[Dict[str, Any]]:
         return self.repo.get_all_job_roles()
@@ -42,7 +48,7 @@ class JobService:
             if not required_skills:
                 required_skills = normalise_required_skills(None, title=title, description="")
 
-        data["required_skills"] = required_skills or []
+        data["required_skills"] = promote_critical_skills_from_jd(required_skills or [], description=description or "")
         role_id = self.repo.create_job_role(data)
 
         # Fire background scoring task immediately after creation
@@ -67,7 +73,7 @@ class JobService:
         return role_id
 
     async def update_job_role(self, role_id: int, updates: Dict[str, Any]) -> bool:
-        skills_updated = "required_skills" in updates
+        skills_updated = bool({"required_skills", "education_requirements", "min_experience"} & updates.keys())
 
         # Auto-extract skills if description is provided but skills list is explicitly empty
         if "description" in updates and updates.get("description", "").strip():
@@ -83,9 +89,15 @@ class JobService:
                     logger.warning(f"Failed to extract skills from JD via AI on update: {e}")
 
         # The database repository expects a JSON string for the required_skills JSONB column
-        if "required_skills" in updates and isinstance(updates["required_skills"], list):
+        if "required_skills" in updates and updates["required_skills"] is not None:
             import json
-            updates["required_skills"] = json.dumps(updates["required_skills"])
+            desc_for_promo = updates.get("description")
+            if desc_for_promo is None:
+                existing_role = self.repo.get_job_role_by_id(role_id)
+                desc_for_promo = (existing_role or {}).get("description") or ""
+            updates["required_skills"] = json.dumps(
+                promote_critical_skills_from_jd(updates["required_skills"], description=desc_for_promo)
+            )
 
         result = self.repo.update_job_role(role_id, updates)
 
@@ -131,7 +143,7 @@ class JobService:
 
     def _score_candidate(self, candidate: Dict[str, Any], req_skills: List[Dict], min_exp: int, role_id: int) -> Dict[str, Any]:
         cid = candidate["id"]
-        exp = int(candidate.get("total_experience_years") or 0)
+        exp = float(candidate.get("total_experience_years") or 0)
         
         # Load candidate details to get primary/secondary skills
         cand_db = self.candidate_repo.get_candidate_by_id(cid)
@@ -161,9 +173,15 @@ class JobService:
             cand_db_for_scoring['skills'] = primary + secondary
             resume_ats_score = compute_resume_ats_score(cand_db_for_scoring)
         
-        fit = calculate_role_fit(cand_skills, req_skills, exp_years=exp, min_exp=min_exp, cand_experience_text=cand_experience_text, resume_ats_score=resume_ats_score)
+        from backend.modules.source.services.source_settings_service import SourceSettingsService
+        scoring_config = SourceSettingsService(self.tenant_id).get_scoring_config()
+        fit = calculate_role_fit(cand_skills, req_skills, exp_years=exp, min_exp=min_exp, cand_experience_text=cand_experience_text, resume_ats_score=resume_ats_score, education_requirements=(self.repo.get_job_role_by_id(role_id) or {}).get("education_requirements"), candidate_education=(cand_db or {}).get("education"), scoring_config=scoring_config)
         
         reasoning = json.dumps({
+            "score_version": 4,
+            "config_sig":        fit.get("config_sig"),
+            "education_score": fit.get("education_score"),
+            "experience_score": fit.get("experience_score"),
             "matched":           fit["matched_skills"],
             "missing":           fit["missing_skills"],
             "partial":           fit.get("partial_skills", []),

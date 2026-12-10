@@ -11,7 +11,7 @@ class QuestionBankService:
     def __init__(self, tenant_id: str = 'public'):
         self.tenant_id = tenant_id
         self.repo = QuestionBankRepository(tenant_id)
-        self.ai = AIAgents()
+        self.ai = AIAgents(tenant_id=self.tenant_id)
 
     def create_question(self, data: Dict[str, Any]) -> int:
         return self.repo.create_question(data)

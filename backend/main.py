@@ -26,8 +26,10 @@ from fastapi import Depends
 # Set up Source & Verify modules
 from backend.modules.source.api.candidates import router as candidates_router
 from backend.modules.source.api.jobs import router as jobs_router
+from backend.modules.source.api.careers import router as careers_router
 from backend.modules.source.api.offers import router as offers_router
 from backend.modules.source.api.forecasting import router as forecasting_router
+from backend.modules.source.api.settings import router as source_settings_router
 
 from backend.modules.verify.api.builder import router as verify_builder_router
 from backend.modules.verify.api.assignments import router as verify_assignments_router
@@ -86,6 +88,15 @@ app.add_middleware(
     ],
 )
 
+from backend.core.load_guard import LoadGuard
+from backend.core.database import DatabaseBusyError
+from fastapi import Request
+app.add_middleware(LoadGuard)
+
+@app.exception_handler(DatabaseBusyError)
+async def database_busy_handler(request: Request, exc: DatabaseBusyError):
+    return JSONResponse(status_code=503, content={"detail": "Database busy; retry shortly"}, headers={"Retry-After": "3"})
+
 # Global API Response
 @app.get("/api/health")
 def health_check():
@@ -116,7 +127,6 @@ from backend.core.scheduler_jobs import (
     run_bimonthly_report,
     run_weekly_attendance_dashboard,
     run_weekly_market_pulse_sync,
-    run_profile_completion_reminders,
 )
 
 scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
@@ -221,9 +231,8 @@ async def start_background_workers():
     # Start APScheduler tasks
     scheduler.add_job(run_missed_clockout_check, CronTrigger(hour="17,21", minute=0))
     scheduler.add_job(run_bimonthly_report, CronTrigger(hour=9, minute=0))
-    scheduler.add_job(run_weekly_attendance_dashboard, CronTrigger(minute="*"))
+    scheduler.add_job(run_weekly_attendance_dashboard, CronTrigger(day_of_week="tue", hour=14, minute=0))
     scheduler.add_job(run_weekly_market_pulse_sync, CronTrigger(day_of_week="mon", hour=3, minute=0))
-    scheduler.add_job(run_profile_completion_reminders, CronTrigger(hour=10, minute=0))
     scheduler.start()
 
     # Launch tenant migrations and workers asynchronously so port 8000 opens immediately
@@ -248,13 +257,17 @@ app.include_router(onboard_alias_router)
 app.include_router(notifications_router, dependencies=[Depends(require_module("deploy"))])
 app.include_router(password_router)
 app.include_router(payroll_router, dependencies=[Depends(require_module("deploy"))])
+from backend.modules.admin.api.ai_control import router as ai_control_router
 app.include_router(admin_router)
+app.include_router(ai_control_router)
 app.include_router(org_router)
 app.include_router(billing_router)
 app.include_router(candidates_router, dependencies=[Depends(require_module("source"))])
 app.include_router(jobs_router, dependencies=[Depends(require_module("source"))])
+app.include_router(careers_router)
 app.include_router(offers_router, dependencies=[Depends(require_module("source"))])
 app.include_router(forecasting_router, dependencies=[Depends(require_module("source"))])
+app.include_router(source_settings_router)
 
 app.include_router(verify_builder_router, dependencies=[Depends(require_module("verify"))])
 app.include_router(verify_assignments_router, dependencies=[Depends(require_module("verify"))])

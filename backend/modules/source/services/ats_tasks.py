@@ -47,7 +47,7 @@ def _run_score_all_candidates_for_role(role_id: int, tenant_id: str):
             cur.execute(f'SET search_path TO "{tenant_id}"')
 
             # Fetch the job role
-            cur.execute("SELECT id, title, description, required_skills, min_experience FROM job_roles WHERE id = %s", (role_id,))
+            cur.execute("SELECT id, title, description, required_skills, min_experience, education_requirements FROM job_roles WHERE id = %s", (role_id,))
             role = cur.fetchone()
             if not role:
                 logger.warning(f"[ATS] Role {role_id} not found in tenant {tenant_id}")
@@ -60,9 +60,12 @@ def _run_score_all_candidates_for_role(role_id: int, tenant_id: str):
             )
             min_exp = role.get("min_experience") or 0
 
-            if not req_skills:
+            if not req_skills and not role.get("education_requirements") and not role.get("min_experience"):
                 logger.warning(f"[ATS] Role {role_id} has no required skills — skipping bulk score")
                 return {"status": "skipped", "message": "No required skills defined for this role"}
+
+            from backend.modules.source.services.source_settings_service import SourceSettingsService
+            scoring_config = SourceSettingsService(tenant_id).get_scoring_config()
 
             # Count total candidates for logging
             cur.execute("SELECT COUNT(*) FROM candidates WHERE status NOT IN ('Archived', 'Rejected')")
@@ -98,7 +101,7 @@ def _run_score_all_candidates_for_role(role_id: int, tenant_id: str):
                             [{"name": s, "level": "expert"} for s in primary] +
                             [{"name": s, "level": "intermediate"} for s in secondary]
                         )
-                        exp_years = int(cand["total_experience_years"] or 0)
+                        exp_years = float(cand["total_experience_years"] or 0)
                         
                         cur.execute("SELECT company, designation, description FROM candidate_experience WHERE candidate_id = %s", (cand["id"],))
                         exp_rows = cur.fetchall()
@@ -113,9 +116,15 @@ def _run_score_all_candidates_for_role(role_id: int, tenant_id: str):
                         }
                         resume_ats_score = compute_resume_ats_score(cand_dict)
 
-                        fit = calculate_role_fit(cand_skills, req_skills, exp_years=exp_years, min_exp=min_exp, cand_experience_text=cand_experience_text, resume_ats_score=resume_ats_score)
+                        cur.execute("SELECT degree FROM candidate_education WHERE candidate_id = %s", (cand["id"],))
+                        degrees = cur.fetchall()
+                        fit = calculate_role_fit(cand_skills, req_skills, exp_years=exp_years, min_exp=min_exp, cand_experience_text=cand_experience_text, resume_ats_score=resume_ats_score, education_requirements=role.get("education_requirements"), candidate_education=degrees, scoring_config=scoring_config)
                         score = fit["score"]
                         reasoning = json.dumps({
+                            "score_version": 4,
+                            "config_sig": fit.get("config_sig"),
+                            "education_score": fit.get("education_score"),
+                            "experience_score": fit.get("experience_score"),
                             "matched":           fit["matched_skills"],
                             "missing":           fit["missing_skills"],
                             "partial":           fit["partial_skills"],
@@ -213,7 +222,7 @@ def _run_score_new_candidate_for_all_roles(candidate_id: int, tenant_id: str):
                 [{"name": s, "level": "expert"} for s in primary] +
                 [{"name": s, "level": "intermediate"} for s in secondary]
             )
-            exp_years = int(cand["total_experience_years"] or 0)
+            exp_years = float(cand["total_experience_years"] or 0)
             
             cur.execute("SELECT company, designation, description FROM candidate_experience WHERE candidate_id = %s", (candidate_id,))
             exp_rows = cur.fetchall()
@@ -228,8 +237,12 @@ def _run_score_new_candidate_for_all_roles(candidate_id: int, tenant_id: str):
             }
             resume_ats_score = compute_resume_ats_score(cand_dict)
 
+            cur.execute("SELECT degree FROM candidate_education WHERE candidate_id = %s", (candidate_id,))
+            degrees = cur.fetchall()
+            from backend.modules.source.services.source_settings_service import SourceSettingsService
+            scoring_config = SourceSettingsService(tenant_id).get_scoring_config()
             # Fetch all active job roles
-            cur.execute("SELECT id, title, description, required_skills, min_experience FROM job_roles")
+            cur.execute("SELECT id, title, description, required_skills, min_experience, education_requirements FROM job_roles")
             roles = cur.fetchall()
 
             scored = 0
@@ -240,12 +253,16 @@ def _run_score_new_candidate_for_all_roles(candidate_id: int, tenant_id: str):
                         title=role["title"] or "",
                         description=role["description"] or "",
                     )
-                    if not req_skills:
+                    if not req_skills and not role.get("education_requirements") and not role.get("min_experience"):
                         continue
 
-                    fit = calculate_role_fit(cand_skills, req_skills, exp_years=exp_years, min_exp=role.get("min_experience") or 0, cand_experience_text=cand_experience_text, resume_ats_score=resume_ats_score)
+                    fit = calculate_role_fit(cand_skills, req_skills, exp_years=exp_years, min_exp=role.get("min_experience") or 0, cand_experience_text=cand_experience_text, resume_ats_score=resume_ats_score, education_requirements=role.get("education_requirements"), candidate_education=degrees, scoring_config=scoring_config)
                     score = fit["score"]
                     reasoning = json.dumps({
+                        "score_version": 4,
+                        "config_sig": fit.get("config_sig"),
+                        "education_score": fit.get("education_score"),
+                        "experience_score": fit.get("experience_score"),
                         "matched":           fit["matched_skills"],
                         "missing":           fit["missing_skills"],
                         "partial":           fit["partial_skills"],

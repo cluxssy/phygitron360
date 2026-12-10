@@ -104,6 +104,13 @@ export function AuthProvider({ children }) {
       return r;
     });
 
+    if (
+      userRoles.includes('super_admin') ||
+      userRoles.includes('superadmin')
+    ) {
+      return true;
+    }
+
     if (Array.isArray(roles)) {
       const allowedRoles = roles.map((r) => r.toLowerCase());
 

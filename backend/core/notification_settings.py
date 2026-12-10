@@ -18,19 +18,15 @@ logger = logging.getLogger(__name__)
 NOTIFICATION_EVENTS: List[Dict[str, Any]] = [
     {
         "event_key": "weekly_attendance_dashboard",
-        "label": "Weekly Missing Hours Report & Defaulters",
+        "label": "Weekly Attendance Dashboard & Defaulters",
         "category": "Employee Central — Attendance",
-        "description": "Crisp weekly missing working-hours report + detailed Excel dashboard sent every Monday to defaulters, org admins, and managers with defaulting team members.",
+        "description": "Weekly summary table (Q of Year, Week, Total Employees, Leave Applied, Attendance Logged, Attendance Missing) plus list of defaulters sent every Tuesday at 2:00 PM IST.",
         "supports_email": True,
         "supports_in_app": True,
         "default_email_enabled": True,
         "default_in_app_enabled": True,
-        "allowed_recipient_roles": ["org_admin", "manager", "employee"],
-        "default_recipient_roles": ["org_admin", "manager", "employee"],
-        "supports_schedule": True,
-        "default_schedule_mode": "auto",
-        "default_schedule_day": "mon",
-        "default_schedule_time": "09:00",
+        "allowed_recipient_roles": ["org_admin", "manager"],
+        "default_recipient_roles": ["org_admin", "manager"],
     },
     {
         "event_key": "bimonthly_attendance_report",
@@ -153,18 +149,6 @@ NOTIFICATION_EVENTS: List[Dict[str, Any]] = [
         "default_recipient_roles": ["org_admin", "employee"],
     },
     {
-        "event_key": "profile_completion_reminder",
-        "label": "Incomplete Profile Reminders",
-        "category": "Employee Central — Profiles",
-        "description": "Daily reminders for new hires (first 5 days from DOJ) and weekly Friday reminders for existing employees with incomplete profiles.",
-        "supports_email": True,
-        "supports_in_app": True,
-        "default_email_enabled": True,
-        "default_in_app_enabled": True,
-        "allowed_recipient_roles": ["employee"],
-        "default_recipient_roles": ["employee"],
-    },
-    {
         "event_key": "assessment_assigned",
         "label": "Assessment Assigned / Invitation",
         "category": "Assessment Central (Verify)",
@@ -237,17 +221,11 @@ class NotificationSettingsService:
                 in_app_enabled BOOLEAN NOT NULL DEFAULT TRUE,
                 recipient_roles TEXT[] NOT NULL DEFAULT '{}'::text[],
                 custom_emails TEXT[] NOT NULL DEFAULT '{}'::text[],
-                schedule_mode TEXT NOT NULL DEFAULT 'auto',
-                schedule_day TEXT NOT NULL DEFAULT 'mon',
-                schedule_time TEXT NOT NULL DEFAULT '09:00',
                 updated_by TEXT,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
-        cur.execute("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS schedule_mode TEXT NOT NULL DEFAULT 'auto'")
-        cur.execute("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS schedule_day TEXT NOT NULL DEFAULT 'mon'")
-        cur.execute("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS schedule_time TEXT NOT NULL DEFAULT '09:00'")
 
     def _default_for_event(self, meta: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -257,45 +235,14 @@ class NotificationSettingsService:
             "description": meta["description"],
             "supports_email": meta["supports_email"],
             "supports_in_app": meta["supports_in_app"],
-            "supports_schedule": bool(meta.get("supports_schedule", False)),
             "allowed_recipient_roles": list(meta["allowed_recipient_roles"]),
             "email_enabled": meta["default_email_enabled"],
             "in_app_enabled": meta["default_in_app_enabled"],
             "recipient_roles": list(meta["default_recipient_roles"]),
             "custom_emails": [],
-            "schedule_mode": meta.get("default_schedule_mode", "auto"),
-            "schedule_day": meta.get("default_schedule_day", "mon"),
-            "schedule_time": meta.get("default_schedule_time", "09:00"),
             "updated_by": None,
             "updated_at": None,
         }
-
-    def _apply_saved_row(self, item: Dict[str, Any], saved: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, Any]:
-        if meta["supports_email"]:
-            item["email_enabled"] = bool(saved.get("email_enabled", item["email_enabled"]))
-        if meta["supports_in_app"]:
-            item["in_app_enabled"] = bool(saved.get("in_app_enabled", item["in_app_enabled"]))
-        saved_roles = saved.get("recipient_roles")
-        if saved_roles is not None:
-            allowed = set(meta["allowed_recipient_roles"])
-            item["recipient_roles"] = [r for r in saved_roles if r in allowed]
-        saved_custom = saved.get("custom_emails")
-        if saved_custom is not None:
-            item["custom_emails"] = [e.strip().lower() for e in saved_custom if e and e.strip()]
-        if meta.get("supports_schedule"):
-            mode = (saved.get("schedule_mode") or item["schedule_mode"]).strip().lower()
-            if mode in ("auto", "manual"):
-                item["schedule_mode"] = mode
-            day = (saved.get("schedule_day") or item["schedule_day"]).strip().lower()
-            if day in ("mon", "tue", "wed", "thu", "fri", "sat", "sun"):
-                item["schedule_day"] = day
-            tm = (saved.get("schedule_time") or item["schedule_time"]).strip()
-            if len(tm) == 5 and tm[2] == ":" and tm[:2].isdigit() and tm[3:].isdigit():
-                item["schedule_time"] = tm
-        item["updated_by"] = saved.get("updated_by")
-        if saved.get("updated_at"):
-            item["updated_at"] = saved["updated_at"].isoformat()
-        return item
 
     def get_all_settings(self) -> List[Dict[str, Any]]:
         db_rows: Dict[str, Dict[str, Any]] = {}
@@ -320,7 +267,20 @@ class NotificationSettingsService:
             item = self._default_for_event(meta)
             saved = db_rows.get(meta["event_key"])
             if saved:
-                self._apply_saved_row(item, saved, meta)
+                if meta["supports_email"]:
+                    item["email_enabled"] = bool(saved.get("email_enabled", item["email_enabled"]))
+                if meta["supports_in_app"]:
+                    item["in_app_enabled"] = bool(saved.get("in_app_enabled", item["in_app_enabled"]))
+                saved_roles = saved.get("recipient_roles")
+                if saved_roles is not None:
+                    allowed = set(meta["allowed_recipient_roles"])
+                    item["recipient_roles"] = [r for r in saved_roles if r in allowed]
+                saved_custom = saved.get("custom_emails")
+                if saved_custom is not None:
+                    item["custom_emails"] = [e.strip().lower() for e in saved_custom if e and e.strip()]
+                item["updated_by"] = saved.get("updated_by")
+                if saved.get("updated_at"):
+                    item["updated_at"] = saved["updated_at"].isoformat()
             result.append(item)
         return result
 
@@ -345,7 +305,17 @@ class NotificationSettingsService:
                 cur.execute("SELECT * FROM notification_settings WHERE event_key = %s", (event_key,))
                 saved = cur.fetchone()
                 if saved:
-                    self._apply_saved_row(item, dict(saved), meta)
+                    if meta["supports_email"]:
+                        item["email_enabled"] = bool(saved.get("email_enabled", item["email_enabled"]))
+                    if meta["supports_in_app"]:
+                        item["in_app_enabled"] = bool(saved.get("in_app_enabled", item["in_app_enabled"]))
+                    saved_roles = saved.get("recipient_roles")
+                    if saved_roles is not None:
+                        allowed = set(meta["allowed_recipient_roles"])
+                        item["recipient_roles"] = [r for r in saved_roles if r in allowed]
+                    saved_custom = saved.get("custom_emails")
+                    if saved_custom is not None:
+                        item["custom_emails"] = [e.strip().lower() for e in saved_custom if e and e.strip()]
         except Exception as e:
             logger.warning("Failed to fetch setting %s for tenant %s: %s", event_key, self.tenant_id, e)
         finally:
@@ -354,7 +324,6 @@ class NotificationSettingsService:
         return item
 
     def update_settings(self, updates: List[Dict[str, Any]], updated_by: str) -> List[Dict[str, Any]]:
-        valid_days = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
         conn = get_db_connection()
         try:
             with conn.cursor() as cur:
@@ -385,41 +354,21 @@ class NotificationSettingsService:
                             seen.add(clean)
                             custom_emails.append(clean)
 
-                    schedule_mode = str(upd.get("schedule_mode") or meta.get("default_schedule_mode", "auto")).strip().lower()
-                    if schedule_mode not in ("auto", "manual"):
-                        raise ValueError("schedule_mode must be 'auto' or 'manual'")
-                    schedule_day = str(upd.get("schedule_day") or meta.get("default_schedule_day", "mon")).strip().lower()
-                    if schedule_day not in valid_days:
-                        raise ValueError("schedule_day must be one of mon..sun")
-                    schedule_time = str(upd.get("schedule_time") or meta.get("default_schedule_time", "09:00")).strip()
-                    if not (len(schedule_time) == 5 and schedule_time[2] == ":" and schedule_time[:2].isdigit() and schedule_time[3:].isdigit()):
-                        raise ValueError("schedule_time must be in HH:MM 24-hour format")
-                    hh, mm = int(schedule_time[:2]), int(schedule_time[3:])
-                    if not (0 <= hh <= 23 and 0 <= mm <= 59):
-                        raise ValueError("schedule_time hours/minutes out of range")
-
                     cur.execute(
                         """
                         INSERT INTO notification_settings (
-                            event_key, email_enabled, in_app_enabled, recipient_roles, custom_emails,
-                            schedule_mode, schedule_day, schedule_time, updated_by, updated_at
+                            event_key, email_enabled, in_app_enabled, recipient_roles, custom_emails, updated_by, updated_at
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                        VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                         ON CONFLICT (event_key) DO UPDATE SET
                             email_enabled = EXCLUDED.email_enabled,
                             in_app_enabled = EXCLUDED.in_app_enabled,
                             recipient_roles = EXCLUDED.recipient_roles,
                             custom_emails = EXCLUDED.custom_emails,
-                            schedule_mode = EXCLUDED.schedule_mode,
-                            schedule_day = EXCLUDED.schedule_day,
-                            schedule_time = EXCLUDED.schedule_time,
                             updated_by = EXCLUDED.updated_by,
                             updated_at = CURRENT_TIMESTAMP
                         """,
-                        (
-                            event_key, email_enabled, in_app_enabled, recipient_roles, custom_emails,
-                            schedule_mode, schedule_day, schedule_time, updated_by,
-                        ),
+                        (event_key, email_enabled, in_app_enabled, recipient_roles, custom_emails, updated_by),
                     )
                 conn.commit()
         finally:

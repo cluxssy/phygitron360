@@ -14,7 +14,7 @@ class SubmissionService:
         self.tenant_id = tenant_id
         self.repo = SubmissionRepository(tenant_id=tenant_id)
         self.assessment_repo = AssessmentRepository(tenant_id=tenant_id)
-        self.ai = AIAgents()
+        self.ai = AIAgents(tenant_id=self.tenant_id)
 
     def submit_assessment(self, data: Dict[str, Any]) -> int:
         """Create initial submission record and trigger background grading."""

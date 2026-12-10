@@ -43,8 +43,8 @@ export default function DeployDashboard() {
   ========================================= */
 
   // Derived once on mount — whether the user has any management or personal permissions
-  const hasAdminClearance   = DEPLOY_MANAGEMENT_PERMS.some(p => hasPermission(p));
-  const hasPersonalClearance = DEPLOY_PERSONAL_PERMS.some(p => hasPermission(p));
+  const hasAdminClearance   = user?.permissions && DEPLOY_MANAGEMENT_PERMS.some(p => user.permissions[p]);
+  const hasPersonalClearance = user?.permissions && DEPLOY_PERSONAL_PERMS.some(p => user.permissions[p]);
 
   // Start in management if they have it; fall back to personal; final fallback is employee view
   const [deployView, setDeployView] = useState(

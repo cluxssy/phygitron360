@@ -207,7 +207,7 @@ async def import_url(
             page_text = re.sub(r"<[^>]+>", "", html)
 
         from backend.common.services.ai.agents import AIAgents
-        ai = AIAgents()
+        ai = AIAgents(tenant_id=current_user["tenant_id"])
         system_prompt = """You are a question-extraction AI. Parse text scraped from a web page and extract assessment questions.
 Respond ONLY with valid JSON: {"questions": [{"question_text": "", "question_type": "mcq|written|coding", "options": [], "correct_answer": "", "marks": 1}]}"""
         result = await ai.ai.generate_json(
@@ -267,7 +267,7 @@ async def import_questions_from_file(
         raise HTTPException(status_code=400, detail="No readable text found in this file.")
 
     from backend.common.services.ai.agents import AIAgents
-    ai = AIAgents()
+    ai = AIAgents(tenant_id=current_user["tenant_id"])
     system_prompt = """You are a question-extraction AI. Parse the text and return structured questions.
 Respond ONLY with valid JSON: {"questions": [{"question_text": "", "question_type": "mcq|written|coding|fill_in", "options": [], "correct_answer": "", "marks": 1, "difficulty": "medium"}]}"""
     result = await ai.ai.generate_json(

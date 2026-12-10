@@ -9,7 +9,7 @@ import {
   Briefcase as BriefcaseIcon, Mail as MailIcon, Phone, ExternalLink,
   ChevronRight, ChevronLeft, ChevronsLeft, ChevronsRight, BarChart, Users as UsersIcon, CheckCircle as CheckCircleIcon,
   Clock as ClockIcon, XCircle as XCircleIcon, AlertCircle,
-  Archive, Pause, Play, Folder, Tag, Check, FileSpreadsheet
+  Archive, Pause, Play, Folder, Tag, Check, FileSpreadsheet, Copy, Globe, Code2, Paintbrush
 } from 'lucide-react';
 import { toast } from 'react-hot-toast';
 import { useLocation, useNavigate, Link } from 'react-router-dom';
@@ -20,8 +20,10 @@ import ActiveCandidates from './ActiveCandidates';
 import InviteStatus from './InviteStatus';
 import ResumeRepo from './ResumeRepo';
 import SkillsForecast from './SkillsForecast';
+import TalentCentralSettings from './TalentCentralSettings';
 import CandidateReportModal from '../components/CandidateReportModal';
 import RoleDetailsModal from '../components/RoleDetailsModal';
+import JobImportModal from '../components/JobImportModal';
 
 import "../../../styles/light-theme-override.css";
 import logo from "../../../assets/phy360.png";
@@ -73,7 +75,37 @@ const TAG_COLORS = [
   { bg: 'bg-violet-50', text: 'text-violet-700', border: 'border-violet-200', dot: 'bg-violet-500' },
 ];
 
-const initFilters = { pool: 'all', location: '', min_exp: 0, exp_range: '', upload_time: [], tag: '', tags: [], sort_by: 'newest', role_id: '', limit: 20 };
+const DEGREES = ['B.Tech','M.Tech','B.E.','M.E.','B.Sc','M.Sc','BCA','MCA','BBA','MBA','B.Com','M.Com','PhD','Diploma'];
+const DEFAULT_SOURCE_SETTINGS_FALLBACK = {
+  scoring: {
+    critical: { enabled: true, weight: 35 },
+    required: { enabled: true, weight: 25 },
+    preferred: { enabled: true, weight: 10 },
+    education: { enabled: true, weight: 15 },
+    experience: { enabled: true, weight: 15 },
+  },
+  education_options: DEGREES,
+  auto_apply_role_filters: true,
+};
+const UPLOAD_MONTH_OPTIONS = [
+  { value: 1, label: 'January' },
+  { value: 2, label: 'February' },
+  { value: 3, label: 'March' },
+  { value: 4, label: 'April' },
+  { value: 5, label: 'May' },
+  { value: 6, label: 'June' },
+  { value: 7, label: 'July' },
+  { value: 8, label: 'August' },
+  { value: 9, label: 'September' },
+  { value: 10, label: 'October' },
+  { value: 11, label: 'November' },
+  { value: 12, label: 'December' },
+];
+const UPLOAD_DAY_OPTIONS = Array.from({ length: 31 }, (_, i) => ({
+  value: i + 1,
+  label: String(i + 1).padStart(2, '0'),
+}));
+const initFilters = { pool: 'all', location: '', min_exp: 0, exp_range: '', exp_ranges: [], education: [], intake_sources: [], uploaded_from: '', uploaded_until: '', upload_time: [], upload_years: [], upload_months: [], upload_days: [], tag: '', tags: [], sort_by: 'newest', role_id: '', limit: 20 };
 
 
 const InlineEmailEditor = ({ candidate, fetchCandidates }) => {
@@ -225,6 +257,7 @@ const MultiSelectDropdown = ({
             </div>
           )}
 
+          <button type="button" className="text-xs text-purple-700 px-2 py-1" onClick={() => onChange([])}>All / clear selection</button>
           {filteredOptions.length === 0 ? (
             <div className="text-xs text-gray-400 py-3 text-center">
               {searchTerm ? `No matches for "${searchTerm}"` : emptyText}
@@ -393,6 +426,7 @@ export default function SourceDashboard() {
   const [jobRoles, setJobRoles] = useState([]);
   const [loading, setLoading] = useState(true);
   const [filters, setFilters] = useState(initFilters);
+  const [appliedFilters, setAppliedFilters] = useState(initFilters);
   const [showFilters, setShowFilters] = useState(true);
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [drawerCandidate, setDrawerCandidate] = useState(null);
@@ -427,6 +461,7 @@ export default function SourceDashboard() {
   // Modals
   const [showUpload, setShowUpload] = useState(false);
   const [showNewRole, setShowNewRole] = useState(false);
+  const [showJobImport, setShowJobImport] = useState(false);
   const [showInvite, setShowInvite] = useState(false);
   const [showScore, setShowScore] = useState(false);
   const [autoRanking, setAutoRanking] = useState(false);
@@ -437,14 +472,33 @@ export default function SourceDashboard() {
   const [showReportModal, setShowReportModal] = useState(false);
   const [viewingRole, setViewingRole] = useState(null);
 
-  // Filter helpers - repository folders
+  // Filter helpers - repository folders & tenant settings
   const [repoFolders, setRepoFolders] = useState([]);
+  const [sourceSettings, setSourceSettings] = useState(DEFAULT_SOURCE_SETTINGS_FALLBACK);
+  const [sourceSettingsDefaults, setSourceSettingsDefaults] = useState(DEFAULT_SOURCE_SETTINGS_FALLBACK);
+
+  const fetchSourceSettings = useCallback(async () => {
+    try {
+      const r = await fetch('/api/source/settings', { credentials: 'include' });
+      const d = await r.json();
+      if (r.ok && d.success && d.data) {
+        setSourceSettings(d.data);
+        if (d.defaults) setSourceSettingsDefaults(d.defaults);
+      }
+    } catch {
+      /* silent */
+    }
+  }, []);
+
+  const educationCatalog = useMemo(() => (
+    Array.isArray(sourceSettings?.education_options) ? sourceSettings.education_options : DEGREES
+  ), [sourceSettings]);
 
   const currentRoleTitle = useMemo(() => {
-    if (!filters.role_id) return '';
-    const r = jobRoles.find(j => String(j.id) === String(filters.role_id));
+    if (!appliedFilters.role_id) return '';
+    const r = jobRoles.find(j => String(j.id) === String(appliedFilters.role_id));
     return r ? r.title : '';
-  }, [filters.role_id, jobRoles]);
+  }, [appliedFilters.role_id, jobRoles]);
 
   const fetchRepoFolders = useCallback(async () => {
     try {
@@ -463,6 +517,22 @@ export default function SourceDashboard() {
     label: f.label || f.id
   })), [repoFolders]);
 
+  const uploadYearOptions = useMemo(() => {
+    const years = new Set();
+    repoFolders.forEach(f => {
+      if (f.year) {
+        years.add(Number(f.year));
+      } else {
+        const m = String(f.id || '').match(/^(\d{4})-/);
+        if (m) years.add(parseInt(m[1], 10));
+      }
+    });
+    return Array.from(years)
+      .filter(y => !Number.isNaN(y))
+      .sort((a, b) => b - a)
+      .map(y => ({ value: y, label: String(y) }));
+  }, [repoFolders]);
+
   const handleTabKeyNav = useTabListKeyNav();
 
   // Form states
@@ -474,7 +544,7 @@ export default function SourceDashboard() {
   const [bulkUploadTriggered, setBulkUploadTriggered] = useState(false);
   const [pendingArchives, setPendingArchives] = useState([]);
   const [processingArchive, setProcessingArchive] = useState(false);
-  const [newRole, setNewRole] = useState({ title: '', description: '', min_experience: 0, required_skills: [] });
+  const [newRole, setNewRole] = useState({ title: '', description: '', min_experience: 0, education_requirements: [], required_skills: [] });
   const [selectedJobRoleIds, setSelectedJobRoleIds] = useState(new Set());
   const [isDeletingJobRoles, setIsDeletingJobRoles] = useState(false);
   const [availableTags, setAvailableTags] = useState([]);
@@ -627,27 +697,45 @@ export default function SourceDashboard() {
     return 0;
   }, [availableTags, candidates]);
 
+  const candidateSearchRequest = useRef(null);
+  useEffect(() => () => candidateSearchRequest.current?.abort(), []);
   const fetchCandidates = useCallback(async (customSearch, page) => {
+    candidateSearchRequest.current?.abort();
+    const controller = new AbortController();
+    candidateSearchRequest.current = controller;
     setLoading(true);
     try {
       const activeSearch = typeof customSearch === 'string' ? customSearch : (typeof debouncedSearch === 'string' ? debouncedSearch : '');
       const currentPage = typeof page === 'number' ? page : dirPage;
       const params = new URLSearchParams();
-      if (filters.pool !== 'all') params.set('pool', filters.pool);
-      if (filters.location) params.set('location', filters.location);
-      if (filters.exp_range) params.set('exp_range', filters.exp_range);
-      if (filters.upload_time && filters.upload_time.length > 0) {
-        filters.upload_time.forEach(time => params.append('upload_time', time));
+      if (appliedFilters.pool !== 'all') params.set('pool', appliedFilters.pool);
+      if (appliedFilters.location) params.set('location', appliedFilters.location);
+      if (appliedFilters.min_exp > 0) params.set('min_exp', appliedFilters.min_exp);
+      if (appliedFilters.exp_range) params.set('exp_range', appliedFilters.exp_range);
+      (appliedFilters.exp_ranges || []).forEach(x => params.append('exp_ranges', x));
+      (appliedFilters.intake_sources || []).forEach(x => params.append('intake_sources', x));
+      (appliedFilters.education || []).forEach(x => params.append('education', x));
+      if (appliedFilters.uploaded_from) params.set('uploaded_from', appliedFilters.uploaded_from + 'T00:00:00');
+      if (appliedFilters.uploaded_until) {
+        const next = new Date(appliedFilters.uploaded_until + 'T00:00:00Z');
+        next.setUTCDate(next.getUTCDate() + 1);
+        params.set('uploaded_until', next.toISOString().slice(0, 19));
       }
-      if (filters.tags && filters.tags.length > 0) {
-        filters.tags.forEach(t => params.append('tags', t));
-      } else if (filters.tag) {
-        params.set('tag', filters.tag);
+      if (appliedFilters.upload_time && appliedFilters.upload_time.length > 0) {
+        appliedFilters.upload_time.forEach(time => params.append('upload_time', time));
       }
-      params.set('sort_by', filters.sort_by);
-      if (filters.role_id) {
-        params.set('role_id', filters.role_id);
-        params.set('limit', filters.limit || 50);
+      (appliedFilters.upload_years || []).forEach(y => params.append('upload_years', y));
+      (appliedFilters.upload_months || []).forEach(m => params.append('upload_months', m));
+      (appliedFilters.upload_days || []).forEach(d => params.append('upload_days', d));
+      if (appliedFilters.tags && appliedFilters.tags.length > 0) {
+        appliedFilters.tags.forEach(t => params.append('tags', t));
+      } else if (appliedFilters.tag) {
+        params.set('tag', appliedFilters.tag);
+      }
+      params.set('sort_by', appliedFilters.sort_by);
+      if (appliedFilters.role_id) {
+        params.set('role_id', appliedFilters.role_id);
+        params.set('limit', appliedFilters.limit || 50);
       } else {
         params.set('limit', dirPageSize === 'all' ? 500 : Number(dirPageSize));
         if (currentPage > 1) {
@@ -658,21 +746,23 @@ export default function SourceDashboard() {
         params.set('search', activeSearch.trim());
       }
 
-      const r = await fetch(`/api/source/candidates/search?${params}`, { credentials: 'include' });
+      const r = await fetch(`/api/source/candidates/search?${params}`, { credentials: 'include', signal: controller.signal });
       if (!r.ok) {
         throw new Error(`HTTP ${r.status}`);
       }
       const d = await r.json();
+      if (controller.signal.aborted) return;
       setCandidates(d.data || []);
       setTotalCandidates(d.total_count ?? (d.data || []).length);
       setSearchBreakdown(d.query_breakdown || null);
     } catch (err) {
+      if (controller.signal.aborted) return;
       console.error('Failed to load candidates:', err);
       toast.error('Failed to load candidates');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
-  }, [filters, debouncedSearch, dirPage, dirPageSize]);
+  }, [appliedFilters, debouncedSearch, dirPage, dirPageSize]);
 
   const fetchActivities = useCallback(async () => {
     setLoadingActivities(true);
@@ -703,17 +793,22 @@ export default function SourceDashboard() {
     fetchJobRoles(); 
     fetchRepoFolders();
     fetchAvailableTags();
-  }, [fetchJobRoles, fetchRepoFolders, fetchAvailableTags]);
+    fetchSourceSettings();
+  }, [fetchJobRoles, fetchRepoFolders, fetchAvailableTags, fetchSourceSettings]);
   useEffect(() => { fetchCandidates(); }, [fetchCandidates]);
 
   useEffect(() => {
     if (currentTab === 'directory') {
       fetchRepoFolders();
+      fetchSourceSettings();
     } else if (currentTab === 'jobs' || currentTab === 'home') {
       fetchJobRoles();
       fetchAvailableTags();
+      fetchSourceSettings();
+    } else if (currentTab === 'settings') {
+      fetchSourceSettings();
     }
-  }, [currentTab, fetchRepoFolders, fetchJobRoles, fetchAvailableTags]);
+  }, [currentTab, fetchRepoFolders, fetchJobRoles, fetchAvailableTags, fetchSourceSettings]);
 
   // ── Prevent Accidental Tab Closure During Upload ───────────────────────────
   useEffect(() => {
@@ -813,7 +908,11 @@ export default function SourceDashboard() {
   useEffect(() => {
     if (!bulkJobId) return;
 
+    let stopped = false;
+    let timer;
     const fetchProgress = async () => {
+      if (stopped) return;
+      if (document.hidden) { timer = setTimeout(fetchProgress, 10000); return; }
       try {
         const r = await fetch(`/api/source/candidates/bulk-upload/${bulkJobId}`, { credentials: 'include' });
         if (r.status === 404) {
@@ -844,12 +943,13 @@ export default function SourceDashboard() {
         }
       } catch (err) {
         console.error('Polling error', err);
+      } finally {
+        if (!stopped) timer = setTimeout(fetchProgress, 5000);
       }
     };
 
     fetchProgress();
-    const interval = setInterval(fetchProgress, 3000);
-    return () => clearInterval(interval);
+    return () => { stopped = true; clearTimeout(timer); };
   }, [bulkJobId, bulkUploadTriggered, fetchCandidates, currentTab]);
 
   // ── Filter candidates client-side ──
@@ -1401,7 +1501,7 @@ export default function SourceDashboard() {
       if (r.ok) {
         toast.success(isEdit ? 'Role updated' : 'Role created');
         setShowNewRole(false);
-        setNewRole({ title: '', description: '', min_experience: 0, required_skills: [] });
+        setNewRole({ title: '', description: '', min_experience: 0, education_requirements: [], required_skills: [] });
         fetchJobRoles();
       } else { toast.error(`Failed to ${isEdit ? 'update' : 'create'} role`); }
     } catch { toast.error('Error saving role'); }
@@ -1410,9 +1510,15 @@ export default function SourceDashboard() {
   const openEditRole = (r) => {
     let parsedSkills = [];
     if (Array.isArray(r.required_skills)) {
-      parsedSkills = r.required_skills.map(s => {
-        if (typeof s === 'string') return { skill: s, level: 'required' };
-        const lvl = (s.level || 'required').toLowerCase();
+      const seen = new Set();
+      parsedSkills = [];
+      r.required_skills.forEach(s => {
+        const skillName = typeof s === 'string' ? s.trim() : (s.skill || s.name || '').trim();
+        if (!skillName) return;
+        const key = skillName.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        const lvl = typeof s === 'string' ? 'required' : (s.level || 'required').toLowerCase();
         let normalizedLevel = 'required';
         if (lvl === 'critical') {
           normalizedLevel = 'critical';
@@ -1421,10 +1527,7 @@ export default function SourceDashboard() {
         } else {
           normalizedLevel = 'required';
         }
-        return {
-          skill: s.skill || s.name || '',
-          level: normalizedLevel
-        };
+        parsedSkills.push({ skill: skillName, level: normalizedLevel });
       });
     }
     setNewRole({
@@ -1432,11 +1535,13 @@ export default function SourceDashboard() {
       title: r.title,
       description: r.description || '',
       min_experience: r.min_experience || 0,
+      education_requirements: r.education_requirements || [],
+      careers_published: !!r.careers_published,
       required_skills: parsedSkills,
     });
     setEditingSkillIdx(null);
     setEditingSkillName('');
-    setNewSkillInput({ name: '', level: 'critical' });
+    setNewSkillInput({ name: '', level: 'required' });
     setShowNewRole(true);
   };
 
@@ -1523,7 +1628,7 @@ export default function SourceDashboard() {
     if (!name) return;
     const already = newRole.required_skills.some(s => (s.name || s.skill || '').toLowerCase() === name.toLowerCase());
     if (already) { toast.error('Skill already added'); return; }
-    setNewRole(r => ({ ...r, required_skills: [...r.required_skills, { skill: name, level: newSkillInput.level || 'critical' }] }));
+    setNewRole(r => ({ ...r, required_skills: [...r.required_skills, { skill: name, level: newSkillInput.level || 'required' }] }));
     setNewSkillInput(s => ({ ...s, name: '' }));
   };
 
@@ -1831,16 +1936,19 @@ export default function SourceDashboard() {
           {(hasPermission(P.SOURCE_FORECAST_VIEW) || hasPermission(P.SOURCE_JOBS_VIEW)) && (
             <button className={currentTab === 'forecast' ? 'active' : ''} onClick={() => setTab('forecast')}>Skills Forecast</button>
           )}
+          {(hasPermission(P.SOURCE_JOBS_MANAGE) || hasPermission(P.SOURCE_CANDIDATES_MANAGE) || hasPermission(P.SOURCE_CANDIDATES_VIEW)) && (
+            <button className={currentTab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}>Settings</button>
+          )}
           <div className="sidebar-brand">
             <img src={ewandzLogo} alt="Ewandz" />
           </div>
         </div>
         
-        <div className="content" style={{ backgroundColor: '#FAF8FF', padding: '24px' }}>
-        <div className="flex flex-col gap-6">
+        <div className="content min-w-0" style={{ backgroundColor: '#FAF8FF', padding: '24px' }}>
+        <div className="flex flex-col gap-6 min-w-0">
 
       {/* ── Header ── */}
-      <div className="flex items-center justify-between gap-4 shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-4 shrink-0 min-w-0">
         <div>
           <p className="text-[10px] font-black uppercase tracking-[0.35em] text-[#7c3aed] mb-3">
             {currentTab === 'upload' ? 'RESUME PROCESSING' :
@@ -1852,6 +1960,7 @@ export default function SourceDashboard() {
              currentTab === 'archive' ? 'CANDIDATE ARCHIVE' :
              currentTab === 'repo' ? 'RESUME REPOSITORY' :
              currentTab === 'forecast' ? 'PREDICTIVE TALENT INTELLIGENCE' :
+             currentTab === 'settings' ? 'WORKSPACE CONFIGURATION' :
              'CANDIDATE DATABASE'}
           </p>
           <h1 className="text-4xl font-black text-black tracking-tight leading-none">
@@ -1869,6 +1978,8 @@ export default function SourceDashboard() {
               <>Resume Repository</>
             ) : currentTab === 'forecast' ? (
               <>Skills Demand Forecast</>
+            ) : currentTab === 'settings' ? (
+              <>Talent Central Settings</>
             ) : currentTab === 'invite-status' ? (
               <>Candidate Invitations</>
             ) : (
@@ -1882,13 +1993,15 @@ export default function SourceDashboard() {
               ? `${jobRoles.length} active roles`
               : currentTab === 'forecast'
               ? 'Future skills demand, capability transitions, and role readiness'
+              : currentTab === 'settings'
+              ? `${user?.company_name || 'Source'} · Scoring Weights, Education Catalog & Filters`
               : currentTab === 'offers' || currentTab === 'active' || currentTab === 'invite-status'
               ? `${user?.company_name || 'Source'} · Talent Acquisition`
               : `${searchTerm ? `${filteredCandidates.length} of ` : ''}${candidates.length} records · ${user?.company_name || 'Source'}`}
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3 min-w-0">
           {(currentTab === 'directory' || currentTab === 'home' || currentTab === 'jobs') && (
             <button
               onClick={() => { fetchCandidates(); fetchJobRoles(); fetchRepoFolders(); }}
@@ -1901,7 +2014,7 @@ export default function SourceDashboard() {
 
           {currentTab === 'directory' && (
             <>
-              <div className="relative w-72 md:w-96">
+              <div className="relative w-full sm:w-64 md:w-80 min-w-0">
                 <span className="absolute inset-y-0 left-0 flex items-center pl-3 pointer-events-none text-gray-400">
                   <Search size={15} />
                 </span>
@@ -1981,8 +2094,62 @@ export default function SourceDashboard() {
           )}
 
           {currentTab === 'jobs' && hasPermission(P.SOURCE_JOBS_MANAGE) && (
+            <button onClick={() => setShowJobImport(true)} className="px-4 py-3 border border-violet-300 text-violet-700 font-bold rounded-xl flex items-center gap-2"><Upload size={16}/> Bulk import</button>
+          )}
+          {currentTab === 'jobs' && user?.tenant_id && (
+            <div className="flex items-center gap-2">
+              <a
+                className="px-4 py-3 border border-violet-200 bg-violet-50 hover:bg-violet-100 text-violet-700 font-semibold rounded-xl text-sm flex items-center gap-2 transition-colors"
+                href={'/careers/' + encodeURIComponent(user.tenant_id)}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <Globe size={15} />
+                <span>Careers Portal</span>
+                <ExternalLink size={13} />
+              </a>
+              <button
+                type="button"
+                title="Copy public careers link"
+                onClick={() => {
+                  const url = `${window.location.origin}/careers/${encodeURIComponent(user.tenant_id)}`;
+                  navigator.clipboard?.writeText(url);
+                  toast.success('Careers portal link copied!');
+                }}
+                className="p-3 border border-gray-200 bg-white hover:bg-gray-50 text-gray-600 rounded-xl transition-colors cursor-pointer"
+              >
+                <Copy size={15} />
+              </button>
+              <button
+                type="button"
+                title="Copy embed snippet (?embed=1) for your website"
+                onClick={() => {
+                  const embedUrl = `${window.location.origin}/careers/${encodeURIComponent(user.tenant_id)}?embed=1`;
+                  const snippet = `<iframe src="${embedUrl}" title="${user?.company_name || 'Careers'} Open Positions" style="width:100%;min-height:760px;border:0;" loading="lazy"></iframe>`;
+                  navigator.clipboard?.writeText(snippet);
+                  toast.success('Careers embed snippet copied!');
+                }}
+                className="p-3 border border-gray-200 bg-white hover:bg-gray-50 text-gray-600 rounded-xl transition-colors cursor-pointer"
+              >
+                <Code2 size={15} />
+              </button>
+              {hasPermission(P.SOURCE_JOBS_MANAGE) && (
+                <a
+                  title="Edit Careers Page live"
+                  href={'/careers/' + encodeURIComponent(user.tenant_id) + '?edit=1'}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="p-3 border border-purple-200 bg-purple-50 hover:bg-purple-100 text-purple-700 rounded-xl transition-colors"
+                >
+                  <Paintbrush size={15} />
+                </a>
+              )}
+            </div>
+          )}
+          {showJobImport && <JobImportModal onClose={() => setShowJobImport(false)} onSaved={fetchJobRoles}/> }
+          {currentTab === 'jobs' && hasPermission(P.SOURCE_JOBS_MANAGE) && (
             <button
-              onClick={() => { setNewRole({ title: '', description: '', min_experience: 0, required_skills: [] }); setEditingSkillIdx(null); setEditingSkillName(''); setNewSkillInput({ name: '', level: 'required' }); setShowNewRole(true); }}
+              onClick={() => { setNewRole({ title: '', description: '', min_experience: 0, education_requirements: [], required_skills: [] }); setEditingSkillIdx(null); setEditingSkillName(''); setNewSkillInput({ name: '', level: 'required' }); setShowNewRole(true); }}
               className="
               px-7
               py-4
@@ -2386,6 +2553,16 @@ export default function SourceDashboard() {
                       <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${colors.bg} ${colors.text} border ${colors.border}`}>
                         Min Exp: {r.min_experience} yrs
                       </span>
+                      {Array.isArray(r.education_requirements) && r.education_requirements.length > 0 && (
+                        <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200">
+                          Edu: {r.education_requirements.join(' / ')}
+                        </span>
+                      )}
+                      {r.careers_published && (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          <Globe size={10} /> Careers Live
+                        </span>
+                      )}
                       <span className={`text-sm font-bold ${candidateCount > 0 ? 'text-gray-800' : 'text-gray-400'}`}>
                         {candidateCount} {candidateCount === 1 ? 'candidate' : 'candidates'}
                       </span>
@@ -2405,12 +2582,15 @@ export default function SourceDashboard() {
                         {r.required_skills.slice(0, 6).map((s, i) => {
                           const skillName = s.name || s.skill || (typeof s === 'string' ? s : '');
                           const rawLvl = (s.level || 'required').toLowerCase();
-                          const isReq = rawLvl === 'required' || rawLvl === 'critical' || rawLvl === 'expert' || rawLvl === 'advanced';
+                          const isCrit = rawLvl === 'critical';
+                          const isReq = rawLvl === 'required' || rawLvl === 'expert' || rawLvl === 'advanced';
                           return (
                             <span 
                               key={i} 
                               className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
-                                isReq 
+                                isCrit
+                                  ? 'bg-violet-50 text-violet-700 border-violet-200'
+                                  : isReq 
                                   ? 'bg-rose-50 text-rose-700 border-rose-200' 
                                   : 'bg-emerald-50 text-emerald-700 border-emerald-200'
                               }`}
@@ -2443,7 +2623,15 @@ export default function SourceDashboard() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            setFilters(f => ({ ...initFilters, role_id: String(r.id), sort_by: 'critical_score' }));
+                            const nextFilters = {
+                              ...initFilters,
+                              role_id: String(r.id),
+                              education: sourceSettings?.auto_apply_role_filters !== false ? (r.education_requirements || []) : [],
+                              min_exp: sourceSettings?.auto_apply_role_filters !== false ? (r.min_experience || 0) : 0,
+                              sort_by: 'fit_score',
+                            };
+                            setFilters(nextFilters);
+                            setAppliedFilters(nextFilters);
                             setTab('directory');
                           }}
                           className="text-xs text-purple-600 hover:text-purple-700 font-semibold flex items-center gap-1 hover:underline cursor-pointer"
@@ -2713,6 +2901,18 @@ export default function SourceDashboard() {
             canManage={hasPermission(P.SOURCE_FORECAST_MANAGE) || hasPermission(P.SOURCE_JOBS_MANAGE)}
           />
         </div>
+      ) : currentTab === 'settings' ? (
+        <div className="flex-1 overflow-y-auto custom-scrollbar">
+          <TalentCentralSettings
+            settings={sourceSettings}
+            defaults={sourceSettingsDefaults}
+            canManage={hasPermission(P.SOURCE_JOBS_MANAGE) || hasPermission(P.SOURCE_CANDIDATES_MANAGE)}
+            onSettingsUpdated={(updated) => {
+              setSourceSettings(updated);
+              setTimeout(() => fetchCandidates(), 600);
+            }}
+          />
+        </div>
       ) : currentTab === 'invite-status' ? (
         <div className="flex-1 flex items-center justify-center">
           {!inviteStatusRoleId ? (
@@ -2748,28 +2948,33 @@ export default function SourceDashboard() {
         <>
           {/* ── Filter Bar ── */}
           {showFilters && (
-            <div className="bg-white rounded-2xl p-5 border border-gray-200 shadow-sm flex flex-wrap gap-4 items-end shrink-0">
-              <div className="flex flex-col gap-1.5">
+            <div className="bg-white rounded-2xl p-5 border border-gray-200 shadow-sm grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-4 items-end shrink-0">
+              <div className="flex flex-col gap-1.5 min-w-0">
                 <label className="text-xs font-medium text-gray-500">Job Role</label>
-                <div className="flex items-center gap-2">
-                  <select
-                    className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
-                    value={filters.role_id}
-                    onChange={e => {
-                      const newRoleId = e.target.value;
-                      setFilters(f => ({ 
-                        ...f, 
-                        role_id: newRoleId,
-                      }));
-                    }}
-                  >
-                    <option value="">All Roles</option>
-                    {jobRoles.map(r => <option key={r.id} value={r.id}>{r.title}</option>)}
-                  </select>
-                </div>
+                <select
+                  className="w-full bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
+                  value={filters.role_id}
+                  onChange={e => {
+                    const newRoleId = e.target.value;
+                    const matchedRole = jobRoles.find(r => String(r.id) === newRoleId);
+                    const autoApply = sourceSettings?.auto_apply_role_filters !== false;
+                    setFilters(f => ({ 
+                      ...f, 
+                      role_id: newRoleId,
+                      ...(autoApply ? {
+                        education: matchedRole?.education_requirements || [],
+                        min_exp: matchedRole?.min_experience || 0,
+                      } : {}),
+                      sort_by: newRoleId ? 'fit_score' : 'newest',
+                    }));
+                  }}
+                >
+                  <option value="">All Roles</option>
+                  {jobRoles.map(r => <option key={r.id} value={r.id}>{r.title}</option>)}
+                </select>
               </div>
 
-              <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-1.5 min-w-0">
                 <label className="text-xs font-medium text-gray-500">Tags</label>
                 <MultiSelectDropdown
                   options={tagOptions}
@@ -2777,14 +2982,14 @@ export default function SourceDashboard() {
                   onChange={(newSelected) => setFilters(f => ({ ...f, tags: newSelected, tag: '' }))}
                   placeholder="All Tags"
                   emptyText="No tags found"
-                  widthClass="w-52"
+                  widthClass="w-full"
                 />
               </div>
 
-              <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-1.5 min-w-0">
                 <label className="text-xs font-medium text-gray-500">Status</label>
                 <select
-                  className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
+                  className="w-full bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
                   value={filters.pool}
                   onChange={e => setFilters(f => ({ ...f, pool: e.target.value }))}
                 >
@@ -2798,64 +3003,92 @@ export default function SourceDashboard() {
                 </select>
               </div>
 
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-medium text-gray-500">Experience</label>
-                <select
-                  className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
-                  value={filters.exp_range}
-                  onChange={e => setFilters(f => ({ ...f, exp_range: e.target.value }))}
-                >
-                  <option value="">Any</option>
-                  <option value="fresher">Fresher (&lt; 1 yr)</option>
-                  <option value="1-2">1 - 2 years</option>
-                  <option value="2-5">2 - 5 years</option>
-                  <option value="5+">5+ years</option>
-                </select>
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-medium text-gray-500">Upload Date</label>
-                <MultiSelectDropdown 
-                  options={uploadDateOptions} 
-                  selected={filters.upload_time} 
-                  onChange={(newSelected) => setFilters(f => ({ ...f, upload_time: newSelected }))} 
+              <div className="flex flex-col gap-1.5 min-w-0">
+                <label className="text-xs font-medium text-gray-500">Minimum Years</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.5"
+                  className="w-full bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
+                  value={filters.min_exp || 0}
+                  onChange={e => setFilters(f => ({ ...f, min_exp: Math.max(0, Number(e.target.value) || 0) }))}
                 />
               </div>
 
-              <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-1.5 min-w-0">
+                <label className="text-xs font-medium text-gray-500">Education</label>
+                <MultiSelectDropdown
+                  options={[...new Set([...educationCatalog, ...(filters.education || [])])].map(v => ({value:v,label:v}))}
+                  selected={filters.education || []}
+                  onChange={v => setFilters(f => ({ ...f, education: v }))}
+                  placeholder="All qualifications"
+                  widthClass="w-full"
+                  searchable
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5 min-w-0">
+                <label className="text-xs font-medium text-gray-500">Resume Source</label>
+                <MultiSelectDropdown
+                  options={[{value:"Manual",label:"Manual"},{value:"Careers",label:"Careers"}]}
+                  selected={filters.intake_sources || []}
+                  onChange={v => setFilters(f => ({...f, intake_sources: v}))}
+                  placeholder="All sources"
+                  widthClass="w-full"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5 min-w-0">
+                <label className="text-xs font-medium text-gray-500">Uploaded Month</label>
+                <MultiSelectDropdown
+                  options={UPLOAD_MONTH_OPTIONS}
+                  selected={filters.upload_months || []}
+                  onChange={v => setFilters(f => ({ ...f, upload_months: v }))}
+                  placeholder="All months"
+                  widthClass="w-full"
+                  searchable
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5 min-w-0">
+                <label className="text-xs font-medium text-gray-500">Uploaded Year</label>
+                <MultiSelectDropdown
+                  options={uploadYearOptions}
+                  selected={filters.upload_years || []}
+                  onChange={v => setFilters(f => ({ ...f, upload_years: v }))}
+                  placeholder="All years"
+                  widthClass="w-full"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5 min-w-0">
+                <label className="text-xs font-medium text-gray-500">Uploaded Dates</label>
+                <MultiSelectDropdown
+                  options={UPLOAD_DAY_OPTIONS}
+                  selected={filters.upload_days || []}
+                  onChange={v => setFilters(f => ({ ...f, upload_days: v }))}
+                  placeholder="All dates"
+                  widthClass="w-full"
+                  searchable
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5 min-w-0">
                 <label className="text-xs font-medium text-gray-500">Location</label>
                 <input
-                  type="text" placeholder="City or Remote"
-                  className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
+                  type="text"
+                  placeholder="City or Remote"
+                  className="w-full bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
                   value={filters.location}
                   onChange={e => setFilters(f => ({ ...f, location: e.target.value }))}
                 />
               </div>
 
-              <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-medium text-gray-500">Sort By</label>
-                <select
-                  className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
-                  value={filters.sort_by}
-                  onChange={e => setFilters(f => ({ ...f, sort_by: e.target.value }))}
-                >
-                  <option value="newest">Newest</option>
-                  <option value="experience">Experience</option>
-                  {filters.role_id && (
-                    <>
-                      <option value="critical_score">Critical Skills Score</option>
-                      <option value="required_score">Required Skills Score</option>
-                      <option value="preferred_score">Preferred Skills Score</option>
-                    </>
-                  )}
-                </select>
-              </div>
-
               {filters.role_id && (
-                <div className="flex flex-col gap-1.5">
+                <div className="flex flex-col gap-1.5 min-w-0">
                   <label className="text-xs font-medium text-gray-500">Show</label>
                   <select
-                    className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
+                    className="w-full bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 text-sm text-gray-700 outline-none focus:border-purple-400 transition-colors"
                     value={filters.limit}
                     onChange={e => setFilters(f => ({ ...f, limit: parseInt(e.target.value) }))}
                   >
@@ -2864,92 +3097,61 @@ export default function SourceDashboard() {
                 </div>
               )}
 
-              <button
-                onClick={() => {
-                  setDirPage(1);
-                  fetchCandidates(searchTerm, 1);
-                }}
-                className="px-6 py-2.5 bg-purple-600 text-white rounded-xl text-sm font-semibold hover:bg-purple-700 transition-colors duration-150 shadow-sm"
-              >
-                Apply
-              </button>
-              <button
-                onClick={() => {
-                  setFilters(initFilters);
-                  setSearchTerm('');
-                  setDirPage(1);
-                }}
-                className="px-5 py-2.5 text-gray-500 rounded-xl text-sm font-medium hover:text-gray-700 transition-colors duration-150"
-              >
-                Reset
-              </button>
-              <button
-                onClick={() => setShowReportModal(true)}
-                className="px-5 py-2.5 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-semibold hover:bg-gray-50 hover:border-gray-300 transition-colors duration-150 flex items-center gap-2 shadow-xs"
-                title="Generate Candidate Shortlist Report (CSV, Excel, PDF)"
-              >
-                <FileSpreadsheet size={14} className="text-purple-600" />
-                <span>Generate Report</span>
-              </button>
-              {(() => {
-                const selectedTags = (filters.tags && filters.tags.length > 0)
-                  ? filters.tags
-                  : (filters.tag ? [filters.tag] : []);
-                const count = selectedTags.length;
-                let tagLabel = '';
-                if (count === 1) {
-                  tagLabel = selectedTags[0] === '__untagged__' ? 'General Pool' : selectedTags[0];
-                } else if (count > 1) {
-                  tagLabel = `${count} Tags`;
-                }
-
-                if (filters.role_id) {
-                  return (
-                    <button
-                      onClick={() => handleAutoRank(filters.role_id, selectedTags)}
-                      disabled={autoRanking}
-                      className="px-6 py-2.5 ml-auto bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-semibold transition-colors duration-150 flex items-center gap-2 shadow-sm disabled:opacity-50"
-                      title={count > 0 ? `Score only CVs matching ${tagLabel} against selected role` : 'Auto score all candidates in database'}
-                    >
-                      {autoRanking ? <Loader2 size={14} className="animate-spin" /> : <Zap size={14} />}
-                      {count > 0 ? `Score: ${tagLabel}` : `Auto Score All`}
-                    </button>
-                  );
-                }
-                if (count > 0) {
-                  return (
-                    <button
-                      onClick={() => toast.error('Please select a Job Role in the filter above to score these candidates against')}
-                      className="px-5 py-2.5 ml-auto bg-purple-50 text-purple-700 border border-purple-200 rounded-xl text-sm font-semibold hover:bg-purple-100 transition-colors duration-150 flex items-center gap-2 shadow-xs"
-                      title="Select a Job Role in the filter to score these tags"
-                    >
-                      <Zap size={14} /> Score Tags (Select Role First)
-                    </button>
-                  );
-                }
-                return null;
-              })()}
+              <div className="col-span-full flex flex-wrap items-center gap-3 pt-3 border-t border-gray-100">
+                <button
+                  onClick={() => {
+                    setDirPage(1);
+                    setAppliedFilters({ ...filters });
+                  }}
+                  className="px-6 py-2.5 bg-purple-600 text-white rounded-xl text-sm font-semibold hover:bg-purple-700 transition-colors duration-150 shadow-sm"
+                >
+                  Apply
+                </button>
+                <button
+                  onClick={() => {
+                    setFilters(initFilters);
+                    setAppliedFilters(initFilters);
+                    setSearchTerm('');
+                    setDirPage(1);
+                  }}
+                  className="px-5 py-2.5 text-gray-500 rounded-xl text-sm font-medium hover:text-gray-700 transition-colors duration-150"
+                >
+                  Reset
+                </button>
+                <button
+                  onClick={() => setShowReportModal(true)}
+                  className="px-5 py-2.5 bg-white border border-gray-200 text-gray-700 rounded-xl text-sm font-semibold hover:bg-gray-50 hover:border-gray-300 transition-colors duration-150 flex items-center gap-2 shadow-xs"
+                  title="Generate Candidate Shortlist Report (CSV, Excel, PDF)"
+                >
+                  <FileSpreadsheet size={14} className="text-purple-600" />
+                  <span>Generate Report</span>
+                </button>
+              </div>
             </div>
           )}
 
           {/* ── Candidate Table ── */}
           <div className="bg-white rounded-2xl border border-gray-200 shadow-sm flex-1 flex flex-col overflow-hidden min-h-0">
+          <div className="overflow-x-auto flex-1 flex flex-col min-h-0">
+          <div className={`${appliedFilters.role_id ? 'min-w-[1060px]' : 'min-w-[740px]'} flex-1 flex flex-col min-h-0`}>
           {/* Table header */}
-          <div className={`grid ${filters.role_id ? 'grid-cols-[40px_1fr_95px_95px_95px_90px_110px_100px_56px]' : 'grid-cols-[40px_1fr_90px_110px_100px_56px]'} gap-4 px-6 py-3 border-b border-gray-100 text-xs font-semibold text-gray-500 uppercase tracking-wider shrink-0 items-center bg-gray-50/50`}>
+          <div className={`grid ${appliedFilters.role_id ? 'grid-cols-[36px_minmax(200px,1fr)_86px_82px_82px_82px_86px_104px_88px_88px_44px]' : 'grid-cols-[40px_1fr_90px_140px_100px_100px_56px]'} gap-3 px-6 py-3 border-b border-gray-100 text-xs font-semibold text-gray-500 uppercase tracking-wider shrink-0 items-center bg-gray-50/50`}>
             <div className="flex items-center justify-center" onClick={toggleAll}>
               <div className={`w-5 h-5 rounded flex items-center justify-center border transition-colors cursor-pointer ${allSelected ? 'bg-purple-600 border-purple-600' : 'border-gray-300 hover:border-purple-400'}`}>
                 {allSelected && <span className="text-white text-xs font-bold">✓</span>}
               </div>
             </div>
             <div>Candidate</div>
-            {filters.role_id && (
+            {appliedFilters.role_id && (
               <>
+                <div className="text-center font-bold text-purple-700">Total Score</div>
                 <div className="text-center font-bold text-violet-700">Critical</div>
                 <div className="text-center font-bold text-rose-700">Required</div>
                 <div className="text-center font-bold text-emerald-700">Preferred</div>
               </>
             )}
             <div className="text-center">Experience</div>
+            <div className="text-center">Education</div>
             <div className="text-center">Status</div>
             <div>Location</div>
             <div></div>
@@ -2973,8 +3175,17 @@ export default function SourceDashboard() {
               <div className="flex flex-col items-center justify-center gap-4 py-24 text-center">
                 <Database size={48} className="text-gray-300" />
                 <div>
-                  <p className="text-lg font-semibold text-gray-800 mb-1">Directory is empty</p>
-                  <p className="text-sm text-gray-500">Upload resumes to get started</p>
+                  {(appliedFilters.pool !== 'all' || appliedFilters.location || appliedFilters.min_exp > 0 || (appliedFilters.education?.length > 0) || (appliedFilters.intake_sources?.length > 0) || (appliedFilters.upload_years?.length > 0) || (appliedFilters.upload_months?.length > 0) || (appliedFilters.upload_days?.length > 0) || (appliedFilters.tags?.length > 0) || appliedFilters.tag || searchTerm) ? (
+                    <>
+                      <p className="text-lg font-semibold text-gray-800 mb-1">No matching candidates found</p>
+                      <p className="text-sm text-gray-500">Try adjusting or resetting your active filters</p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-lg font-semibold text-gray-800 mb-1">Directory is empty</p>
+                      <p className="text-sm text-gray-500">Upload resumes to get started</p>
+                    </>
+                  )}
                 </div>
               </div>
             ) : filteredCandidates.length === 0 ? (
@@ -2990,7 +3201,7 @@ export default function SourceDashboard() {
                 <div
                   key={c.id}
                   onClick={() => setDrawerCandidate(c)}
-                  className={`grid ${filters.role_id ? 'grid-cols-[40px_1fr_95px_95px_95px_90px_110px_100px_56px]' : 'grid-cols-[40px_1fr_90px_110px_100px_56px]'} gap-4 px-6 py-4 items-center cursor-pointer transition-colors duration-150 group ${drawerCandidate?.id === c.id ? 'bg-purple-50' : 'hover:bg-gray-50'}`}
+                  className={`grid ${appliedFilters.role_id ? 'grid-cols-[36px_minmax(200px,1fr)_86px_82px_82px_82px_86px_104px_88px_88px_44px]' : 'grid-cols-[40px_1fr_90px_140px_100px_100px_56px]'} gap-3 px-6 py-4 items-center cursor-pointer transition-colors duration-150 group ${drawerCandidate?.id === c.id ? 'bg-purple-50' : 'hover:bg-gray-50'}`}
                 >
                   {/* Checkbox */}
                   <div className="flex items-center justify-center" onClick={e => { e.stopPropagation(); toggle(c.id); }}>
@@ -3006,7 +3217,7 @@ export default function SourceDashboard() {
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <p className="font-semibold text-gray-800 text-sm truncate m-0">{c.full_name || '—'}</p>
+                        <p className="font-semibold text-gray-800 text-sm truncate m-0">{c.full_name || '—'}</p><span className="text-xs text-violet-700">{c.intake_source || 'Manual'}</span>
                         {(c.tags && c.tags.length > 0) || (c.manual_tags && c.manual_tags.length > 0) ? (
                           <>
                             {(c.tags || []).slice(0, 3).map((t, idx) => (
@@ -3059,8 +3270,9 @@ export default function SourceDashboard() {
                     </div>
                   </div>
 
-                  {/* Critical, Required & Preferred Scores */}
-                  {filters.role_id && (() => {
+                  {/* Total, Critical, Required & Preferred Scores */}
+                  {appliedFilters.role_id && (() => {
+                    const totalPct = c.fit_score != null ? Math.round(c.fit_score) : null;
                     const critTot = c.critical_total || 0;
                     const critMat = c.critical_matched || 0;
                     const critPct = critTot > 0 ? Math.round((critMat / critTot) * 100) : (c.critical_score != null ? Math.round(c.critical_score) : null);
@@ -3075,9 +3287,19 @@ export default function SourceDashboard() {
 
                     return (
                       <>
+                        {/* Total Score */}
+                        <div className="flex flex-col items-center justify-center">
+                          <span
+                            className={`px-2.5 py-1 rounded-lg border text-xs font-extrabold ${SCORE_COLOR(totalPct)}`}
+                            title="Weighted ATS Total Score (35% Critical, 25% Required, 10% Preferred, 15% Education, 15% Experience)"
+                          >
+                            {totalPct != null ? `${totalPct}%` : '—'}
+                          </span>
+                        </div>
+
                         {/* Critical */}
                         <div className="flex flex-col items-center justify-center">
-                          <span 
+                          <span
                             className={`px-2.5 py-1 rounded-lg border text-xs font-bold ${SCORE_COLOR(critPct)}`}
                             title={critTot > 0 ? `${critMat}/${critTot} critical skills matched` : 'No critical skills'}
                           >
@@ -3124,8 +3346,30 @@ export default function SourceDashboard() {
                   })()}
 
                   {/* Exp */}
-                  <div className="text-center">
-                    <span className="text-sm font-medium text-gray-700">{c.total_experience_years ?? '—'} yrs</span>
+                  <div className="flex flex-col items-center justify-center text-center">
+                    <span className="text-xs font-semibold text-gray-700">{c.total_experience_years ?? '—'} yrs</span>
+                    {appliedFilters.role_id && c.experience_score != null && (
+                      <span className={`mt-0.5 px-2 py-0.5 rounded border text-[10px] font-bold ${SCORE_COLOR(Math.round(c.experience_score))}`}>
+                        {Math.round(c.experience_score)}%
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Education */}
+                  <div className="flex flex-col items-center justify-center text-center min-w-0">
+                    {appliedFilters.role_id && c.education_score != null && (
+                      <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${SCORE_COLOR(Math.round(c.education_score))}`}>
+                        {Math.round(c.education_score)}%
+                      </span>
+                    )}
+                    <span
+                      className="text-[11px] text-gray-600 font-medium truncate max-w-full mt-0.5"
+                      title={Array.isArray(c.education) && c.education.length > 0 ? c.education.map(e => e.degree || e.institution).filter(Boolean).join(', ') : 'No degree listed'}
+                    >
+                      {Array.isArray(c.education) && c.education.length > 0
+                        ? (c.education.map(e => e.degree || e.institution).filter(Boolean).slice(0, 2).join(', ') || '—')
+                        : '—'}
+                    </span>
                   </div>
 
                   {/* Status */}
@@ -3153,6 +3397,8 @@ export default function SourceDashboard() {
           </div>
 
           {/* ── Directory Pagination Bar ── */}
+          </div>
+          </div>
           {filteredCandidates.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-3.5 border-t border-gray-100 bg-gray-50/70 text-xs text-gray-600 rounded-b-2xl">
               <div className="flex items-center gap-2">
@@ -3299,7 +3545,7 @@ export default function SourceDashboard() {
       <CandidateDrawer
         candidate={drawerCandidate}
         jobRoles={jobRoles}
-        roleId={filters.role_id}
+        roleId={appliedFilters.role_id}
         onClose={() => setDrawerCandidate(null)}
         onRefresh={fetchCandidates}
       />
@@ -3616,6 +3862,14 @@ export default function SourceDashboard() {
 
 
 
+            <div>
+              <label className="flex items-center gap-2 mb-3"><input type="checkbox" checked={!!newRole.careers_published} onChange={e=>setNewRole(r=>({...r,careers_published:e.target.checked}))}/> Publish to public careers portal</label>
+              <label className="text-sm font-medium text-gray-700">Education requirements (any selected qualification)</label>
+              <MultiSelectDropdown options={[...new Set([...educationCatalog, ...(newRole.education_requirements || [])])].map(v => ({value:v,label:v}))}
+                selected={newRole.education_requirements || []} onChange={v => setNewRole(r => ({...r, education_requirements:v}))}
+                placeholder="No education requirement" widthClass="w-full" searchable />
+            </div>
+
             {/* Skills Builder */}
             <div>
               <div className="flex items-center justify-between mb-2">
@@ -3643,6 +3897,7 @@ export default function SourceDashboard() {
                   </span>
                 </span>
               </div>
+
 
               {/* Existing skill chips */}
               {newRole.required_skills.length > 0 && (
@@ -4041,7 +4296,7 @@ export default function SourceDashboard() {
         onClose={() => setShowReportModal(false)}
         candidates={filteredCandidates}
         roleTitle={currentRoleTitle}
-        filters={filters}
+        filters={appliedFilters}
         companyName={user?.company_name || 'Phygitron 360'}
       />
 
@@ -4058,11 +4313,15 @@ export default function SourceDashboard() {
           onViewCandidates={(role) => {
             setViewingRole(null);
             const targetRole = role && role.id ? role : viewingRole;
-            setFilters(prev => ({ 
-              ...initFilters, 
+            const nextFilters = {
+              ...initFilters,
               role_id: String(targetRole.id),
-              sort_by: 'critical_score'
-            }));
+              education: sourceSettings?.auto_apply_role_filters !== false ? (targetRole.education_requirements || []) : [],
+              min_exp: sourceSettings?.auto_apply_role_filters !== false ? (targetRole.min_experience || 0) : 0,
+              sort_by: 'fit_score',
+            };
+            setFilters(nextFilters);
+            setAppliedFilters(nextFilters);
             setTab('directory');
           }}
           candidateCount={getJobRoleCandidateCount(viewingRole)}

@@ -4,6 +4,7 @@ from psycopg2.pool import ThreadedConnectionPool
 import json
 import logging
 import os
+import threading
 from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
@@ -27,23 +28,27 @@ DB_NAME = os.getenv("DB_NAME", "hrms_db")
 DB_USER = os.getenv("DB_USER", "postgres")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "")
 
-DB_MAX_CONNECTIONS = int(os.getenv("DB_MAX_CONNECTIONS", "30"))
-DB_MIN_CONNECTIONS = int(os.getenv("DB_MIN_CONNECTIONS", "5"))
+DB_MAX_CONNECTIONS = int(os.getenv("DB_MAX_CONNECTIONS", "12"))
+DB_MIN_CONNECTIONS = int(os.getenv("DB_MIN_CONNECTIONS", "1"))
 
 _pool = None
+_pool_lock = threading.Lock()
+DB_POOL_WAIT_SECONDS = float(os.getenv("DB_POOL_WAIT_SECONDS", "2"))
+_pool_slots = threading.BoundedSemaphore(DB_MAX_CONNECTIONS)
+
+class DatabaseBusyError(RuntimeError):
+    """Database pool capacity exhausted; callers may retry later."""
 
 def get_db_pool():
     global _pool
-    if _pool is None:
-        _pool = ThreadedConnectionPool(
-            minconn=DB_MIN_CONNECTIONS,
-            maxconn=DB_MAX_CONNECTIONS,
-            host=DB_HOST,
-            port=DB_PORT,
-            dbname=DB_NAME,
-            user=DB_USER,
-            password=DB_PASSWORD
-        )
+    with _pool_lock:
+        if _pool is None:
+            _pool = ThreadedConnectionPool(
+                minconn=DB_MIN_CONNECTIONS, maxconn=DB_MAX_CONNECTIONS,
+                host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER,
+                password=DB_PASSWORD, connect_timeout=5,
+                application_name="phygitron360"
+            )
     return _pool
 
 class PooledConnectionWrapper:
@@ -57,25 +62,21 @@ class PooledConnectionWrapper:
         return getattr(self._conn, name)
         
     def close(self):
-        if not self._closed:
-            is_dead = False
-            try:
-                if self._conn.closed:
-                    is_dead = True
-                else:
-                    if hasattr(self._conn, 'get_transaction_status'):
-                        if self._conn.get_transaction_status() != 0:
-                            self._conn.rollback()
-                    else:
-                        self._conn.rollback()
-            except Exception:
-                is_dead = True
-            try:
-                self._pool.putconn(self._conn, close=is_dead)
-            except Exception:
-                pass
-            self._closed = True
-            
+        if self._closed:
+            return
+        self._closed = True
+        dead = bool(self._conn.closed)
+        try:
+            if not dead:
+                # Clear committed session settings (including tenant search_path).
+                self._conn.reset()
+        except Exception:
+            dead = True
+        try:
+            self._pool.putconn(self._conn, close=dead)
+        finally:
+            _pool_slots.release()
+
     def __enter__(self):
         self._conn.__enter__()
         return self
@@ -90,35 +91,19 @@ import time
 from psycopg2.pool import PoolError
 
 def get_db_connection():
-    """Returns a connection from the ThreadedConnectionPool with retry."""
-    pool = get_db_pool()
-    for _ in range(150):  # Retry for up to 15 seconds
-        try:
-            conn = pool.getconn()
-            if conn.closed:
-                try:
-                    pool.putconn(conn, close=True)
-                except Exception:
-                    pass
-                continue
-            return PooledConnectionWrapper(conn, pool)
-        except (PoolError, psycopg2.OperationalError):
-            time.sleep(0.1)
-    # If it still fails, let it raise the error naturally
-    conn = pool.getconn()
-    return PooledConnectionWrapper(conn, pool)
-
-def _execute_optional_sql(cur, savepoint_name, statements, warning_prefix):
-    """Run optional DDL statements inside a savepoint so failures do not abort the migration transaction."""
+    """Bound waiting and return each connection exactly once."""
+    if not _pool_slots.acquire(timeout=DB_POOL_WAIT_SECONDS):
+        raise DatabaseBusyError("Database is busy; retry shortly")
     try:
-        cur.execute(f"SAVEPOINT {savepoint_name}")
-        for stmt in statements:
-            cur.execute(stmt)
-        cur.execute(f"RELEASE SAVEPOINT {savepoint_name}")
-    except Exception as e:
-        cur.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name}")
-        logger.warning(f"{warning_prefix}: {e}")
-
+        pool = get_db_pool()
+        conn = pool.getconn()
+        if conn.closed:
+            pool.putconn(conn, close=True)
+            conn = pool.getconn()
+        return PooledConnectionWrapper(conn, pool)
+    except BaseException:
+        _pool_slots.release()
+        raise
 
 def create_tables(schema_name='public'):
     """Initializes the database schema for PostgreSQL."""
@@ -135,12 +120,13 @@ def create_tables(schema_name='public'):
 
         # --- Master Registry (Only in Public) ---
         if schema_name == 'public':
-            _execute_optional_sql(
-                cur,
-                "pgvector_ext",
-                ["CREATE EXTENSION IF NOT EXISTS vector;"],
-                "pgvector extension creation notice",
-            )
+            try:
+                cur.execute("SAVEPOINT sp_pgvector_ext;")
+                cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                cur.execute("RELEASE SAVEPOINT sp_pgvector_ext;")
+            except Exception as e:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_pgvector_ext;")
+                logger.warning(f"pgvector extension creation notice: {e}")
             cur.execute('''
                 CREATE TABLE IF NOT EXISTS tenants (
                     id TEXT PRIMARY KEY, -- tenant_acme_corp
@@ -156,6 +142,16 @@ def create_tables(schema_name='public'):
                 )
             ''')
             
+            cur.execute("""CREATE TABLE IF NOT EXISTS public.ai_usage_events (
+                id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, provider TEXT NOT NULL,
+                model TEXT NOT NULL, status TEXT NOT NULL, input_tokens BIGINT,
+                output_tokens BIGINT, estimated_usd NUMERIC(18,8), latency_ms INTEGER,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+            cur.execute("CREATE INDEX IF NOT EXISTS ai_usage_tenant_date ON public.ai_usage_events(tenant_id,created_at)")
+            cur.execute("CREATE INDEX IF NOT EXISTS ai_usage_provider_date ON public.ai_usage_events(provider,created_at)")
+            cur.execute("""CREATE TABLE IF NOT EXISTS public.ai_usage_limits (
+                tenant_id TEXT PRIMARY KEY, monthly_requests INTEGER NOT NULL CHECK(monthly_requests>=0))""")
+
             cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS timezone TEXT DEFAULT 'Asia/Kolkata'")
             cur.execute("ALTER TABLE tenants ADD COLUMN IF NOT EXISTS settings JSONB DEFAULT '{}'::jsonb")
             
@@ -461,15 +457,14 @@ def create_tables(schema_name='public'):
         cur.execute("ALTER TABLE candidates DROP COLUMN IF EXISTS work_authorization")
         cur.execute("ALTER TABLE candidates DROP COLUMN IF EXISTS github_url")
         cur.execute("ALTER TABLE candidates DROP COLUMN IF EXISTS skills")
-        _execute_optional_sql(
-            cur,
-            "pgvector_col",
-            [
-                "ALTER TABLE candidates ADD COLUMN IF NOT EXISTS embedding vector(768)",
-                "CREATE INDEX IF NOT EXISTS idx_candidates_embedding ON candidates USING hnsw (embedding vector_cosine_ops)",
-            ],
-            "Could not create candidate vector column/index",
-        )
+        try:
+            cur.execute("SAVEPOINT sp_candidate_vector;")
+            cur.execute("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS embedding vector(768)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_candidates_embedding ON candidates USING hnsw (embedding vector_cosine_ops)")
+            cur.execute("RELEASE SAVEPOINT sp_candidate_vector;")
+        except Exception as e:
+            cur.execute("ROLLBACK TO SAVEPOINT sp_candidate_vector;")
+            logger.warning(f"Could not create candidate vector column/index: {e}")
 
         # 3.0.1) Skill Taxonomy
         cur.execute('''
@@ -501,14 +496,10 @@ def create_tables(schema_name='public'):
         ''')
         cur.execute("ALTER TABLE skill_graph_edges ADD COLUMN IF NOT EXISTS weight DECIMAL(5, 4) DEFAULT 0.5000")
         cur.execute("ALTER TABLE skill_graph_edges ADD COLUMN IF NOT EXISTS evidence_count INTEGER DEFAULT 1")
-        _execute_optional_sql(
-            cur,
-            "skill_graph_unique_idx",
-            [
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_graph_unique ON skill_graph_edges(from_skill_id, to_skill_id, relation)"
-            ],
-            "Could not create unique index on skill_graph_edges",
-        )
+        try:
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_skill_graph_unique ON skill_graph_edges(from_skill_id, to_skill_id, relation)")
+        except Exception:
+            pass
 
         # 3.0.2.a) Tenant Skill Demand Time-Series
         cur.execute('''
@@ -573,6 +564,13 @@ def create_tables(schema_name='public'):
             )
         ''')
 
+        cur.execute("ALTER TABLE job_roles ADD COLUMN IF NOT EXISTS education_requirements TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[]")
+        cur.execute("ALTER TABLE job_roles ADD COLUMN IF NOT EXISTS careers_published BOOLEAN NOT NULL DEFAULT FALSE")
+        cur.execute("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS intake_source TEXT NOT NULL DEFAULT 'Manual'")
+        cur.execute("ALTER TABLE candidates ADD COLUMN IF NOT EXISTS received_at TIMESTAMP")
+        cur.execute("UPDATE candidates SET received_at=COALESCE(created_at,CURRENT_TIMESTAMP) WHERE received_at IS NULL")
+        cur.execute("ALTER TABLE candidates ALTER COLUMN received_at SET DEFAULT CURRENT_TIMESTAMP")
+        cur.execute("ALTER TABLE candidates ALTER COLUMN received_at SET NOT NULL")
         # 3.0.3.b) Resume Folders (Sub-folders organized by month and role)
         cur.execute('''
             CREATE TABLE IF NOT EXISTS resume_folders (
@@ -1069,6 +1067,10 @@ def create_tables(schema_name='public'):
 
         # 3.5) Candidate & Talent Vault Performance Indexes
         cur.execute("CREATE INDEX IF NOT EXISTS idx_candidates_created_at ON candidates(created_at DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_candidates_received_at_id ON candidates(received_at DESC, id DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_candidates_intake_received ON candidates(intake_source, received_at DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_candidates_created_id ON candidates(created_at DESC, id DESC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_candidate_education_degree_normalized ON candidate_education ((regexp_replace(lower(coalesce(degree,'')), '[^a-z0-9]', '', 'g')), candidate_id)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_candidates_total_exp ON candidates(total_experience_years)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_candidates_status ON candidates(status)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_candidates_location ON candidates(location)")
@@ -1710,27 +1712,10 @@ def create_tables(schema_name='public'):
         cur.execute('''
             CREATE TABLE IF NOT EXISTS weekly_report_log (
                 id SERIAL PRIMARY KEY,
-                tenant_id TEXT NOT NULL DEFAULT 'public',
                 year INTEGER NOT NULL,
                 iso_week INTEGER NOT NULL,
                 sent_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(tenant_id, year, iso_week)
-            )
-        ''')
-        cur.execute("ALTER TABLE weekly_report_log ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'public'")
-        cur.execute("ALTER TABLE weekly_report_log DROP CONSTRAINT IF EXISTS weekly_report_log_year_iso_week_key")
-        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_weekly_report_log_tenant_week ON weekly_report_log(tenant_id, year, iso_week)")
-
-        # --- Profile Completion Reminder Log Table ---
-        cur.execute('''
-            CREATE TABLE IF NOT EXISTS profile_completion_reminder_log (
-                id SERIAL PRIMARY KEY,
-                tenant_id TEXT NOT NULL DEFAULT 'public',
-                employee_code TEXT NOT NULL,
-                reminder_date DATE NOT NULL,
-                cadence TEXT NOT NULL CHECK (cadence IN ('daily_new', 'weekly_friday')),
-                sent_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(tenant_id, employee_code, reminder_date)
+                UNIQUE(year, iso_week)
             )
         ''')
 
@@ -1742,16 +1727,10 @@ def create_tables(schema_name='public'):
                 in_app_enabled BOOLEAN NOT NULL DEFAULT TRUE,
                 recipient_roles TEXT[] NOT NULL DEFAULT '{}'::text[],
                 custom_emails TEXT[] NOT NULL DEFAULT '{}'::text[],
-                schedule_mode TEXT NOT NULL DEFAULT 'auto',
-                schedule_day TEXT NOT NULL DEFAULT 'mon',
-                schedule_time TEXT NOT NULL DEFAULT '09:00',
                 updated_by TEXT,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
-        cur.execute("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS schedule_mode TEXT NOT NULL DEFAULT 'auto'")
-        cur.execute("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS schedule_day TEXT NOT NULL DEFAULT 'mon'")
-        cur.execute("ALTER TABLE notification_settings ADD COLUMN IF NOT EXISTS schedule_time TEXT NOT NULL DEFAULT '09:00'")
 
         # --- Alterations and Indexes ---
         cur.execute("ALTER TABLE leaves ADD COLUMN IF NOT EXISTS is_retroactive BOOLEAN DEFAULT FALSE")
@@ -1833,6 +1812,122 @@ def create_tables(schema_name='public'):
         ''')
         cur.execute("CREATE INDEX IF NOT EXISTS idx_lexai_files_emp ON lexai_files(employee_code)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_lexai_files_folder ON lexai_files(folder_id)")
+
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS source_settings (
+                id INTEGER PRIMARY KEY DEFAULT 1,
+                settings JSONB NOT NULL DEFAULT '{}'::jsonb,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+
+        # Promote JD critical skills (preserving critical/required/preferred) and recalculate stale role_fit scores
+        try:
+            from backend.modules.source.services.ats_engine import (
+                promote_critical_skills_from_jd,
+                normalise_required_skills,
+                calculate_role_fit,
+                compute_resume_ats_score,
+            )
+            cur.execute("SELECT id, title, description, required_skills, min_experience, education_requirements FROM job_roles")
+            role_rows = cur.fetchall()
+            roles_by_id = {}
+            for r_id, r_title, r_desc, r_skills, r_min_exp, r_edu in role_rows:
+                merged = promote_critical_skills_from_jd(r_skills, description=r_desc or "")
+                orig_norm = r_skills if isinstance(r_skills, list) else []
+                if merged != orig_norm:
+                    cur.execute(
+                        "UPDATE job_roles SET required_skills = %s::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                        (json.dumps(merged), r_id),
+                    )
+                roles_by_id[r_id] = {
+                    "id": r_id,
+                    "title": r_title or "",
+                    "description": r_desc or "",
+                    "required_skills": merged,
+                    "min_experience": r_min_exp or 0,
+                    "education_requirements": r_edu or [],
+                }
+
+            from backend.modules.source.services.source_settings_service import normalize_scoring_config
+            cur.execute("SELECT settings FROM source_settings WHERE id = 1")
+            _ss_row = cur.fetchone()
+            scoring_config = normalize_scoring_config((_ss_row[0] or {}).get("scoring") if _ss_row and isinstance(_ss_row[0], dict) else None, strict=False)
+            cur.execute("""
+                SELECT id, entity_id, job_role_id, reasoning
+                FROM ai_scores
+                WHERE entity_type = 'candidate' AND score_type = 'role_fit'
+                  AND (reasoning IS NULL OR reasoning NOT LIKE '%"score_version": 4%')
+            """)
+            stale_scores = cur.fetchall()
+            for score_id, cand_id, role_id, _ in stale_scores:
+                role = roles_by_id.get(role_id)
+                if not role:
+                    continue
+                cur.execute(
+                    "SELECT primary_skills, secondary_skills, total_experience_years, location, ai_summary FROM candidates WHERE id = %s",
+                    (cand_id,),
+                )
+                cand_row = cur.fetchone()
+                if not cand_row:
+                    continue
+                p_skills, s_skills, exp_yrs, loc, ai_summary = cand_row
+                primary = p_skills if isinstance(p_skills, list) else []
+                secondary = s_skills if isinstance(s_skills, list) else []
+                cand_skills = [{"name": s, "level": "expert"} for s in primary] + [{"name": s, "level": "intermediate"} for s in secondary]
+
+                cur.execute("SELECT company, designation, description FROM candidate_experience WHERE candidate_id = %s", (cand_id,))
+                exp_text = " ".join(f"{e[0] or ''} {e[1] or ''} {e[2] or ''}" for e in cur.fetchall())
+                if ai_summary:
+                    exp_text = f"{exp_text} {ai_summary}".strip()
+
+                cur.execute("SELECT degree FROM candidate_education WHERE candidate_id = %s", (cand_id,))
+                degrees = [{"degree": d[0]} for d in cur.fetchall() if d[0]]
+
+                req_skills = normalise_required_skills(
+                    role["required_skills"],
+                    title=role["title"],
+                    description=role["description"],
+                )
+                fit = calculate_role_fit(
+                    cand_skills,
+                    req_skills,
+                    exp_years=float(exp_yrs or 0),
+                    min_exp=float(role["min_experience"] or 0),
+                    cand_experience_text=exp_text,
+                    resume_ats_score=compute_resume_ats_score({
+                        "skills": primary + secondary,
+                        "total_experience_years": float(exp_yrs or 0),
+                        "location": loc,
+                    }),
+                    education_requirements=role["education_requirements"],
+                    candidate_education=degrees,
+                    scoring_config=scoring_config,
+                )
+                new_reasoning = json.dumps({
+                    "score_version": 4,
+                    "config_sig": fit.get("config_sig"),
+                    "education_score": fit.get("education_score"),
+                    "experience_score": fit.get("experience_score"),
+                    "matched": fit["matched_skills"],
+                    "missing": fit["missing_skills"],
+                    "partial": fit.get("partial_skills", []),
+                    "critical_score": fit.get("critical_score"),
+                    "required_score": fit.get("required_score"),
+                    "preferred_score": fit.get("preferred_score"),
+                    "critical_matched": fit.get("critical_matched", 0),
+                    "critical_total": fit.get("critical_total", 0),
+                    "required_matched": fit.get("required_matched", 0),
+                    "required_total": fit.get("required_total", 0),
+                    "preferred_matched": fit.get("preferred_matched", 0),
+                    "preferred_total": fit.get("preferred_total", 0),
+                })
+                cur.execute(
+                    "UPDATE ai_scores SET score = %s, reasoning = %s, computed_at = CURRENT_TIMESTAMP WHERE id = %s",
+                    (fit["score"], new_reasoning, score_id),
+                )
+        except Exception as mig_err:
+            logger.warning(f"Critical skills / ATS score migration notice in {schema_name}: {mig_err}")
 
         conn.commit()
     except Exception as e:

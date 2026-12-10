@@ -15,7 +15,7 @@ async def _async_background_grade(result_id: int, assessment_id: int, user_id: i
     try:
         repo = SubmissionRepository(tenant_id=tenant_id)
         assessment_repo = AssessmentRepository(tenant_id=tenant_id)
-        ai_agents = AIAgents()
+        ai_agents = AIAgents(tenant_id=tenant_id)
 
         asm = assessment_repo.get_assessment_by_id(assessment_id)
         if not asm:

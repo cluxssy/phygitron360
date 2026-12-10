@@ -53,7 +53,7 @@ def send_welcome_email(to_email: str, company_name: str, temp_password: str, sub
     text_content = build_white_label_text("Workspace Provisioned", "Your Organization Workspace is Ready!", body_text, "Phygitron 360 Platform Team", workspace_url)
     
     smtp_host = os.getenv("SMTP_HOST") or os.getenv("SMTP_SERVER")
-    smtp_port = int(os.getenv("SMTP_PORT", 587))
+    smtp_port = int(os.getenv("SMTP_PORT") or 587)
     smtp_user = os.getenv("SMTP_USER")
     smtp_pass = os.getenv("SMTP_PASS") or os.getenv("SMTP_PASSWORD")
     

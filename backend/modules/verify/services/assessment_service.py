@@ -9,7 +9,7 @@ class AssessmentService:
     def __init__(self, tenant_id: str = 'public'):
         self.tenant_id = tenant_id
         self.repo = AssessmentRepository(tenant_id=tenant_id)
-        self.ai_agents = AIAgents()
+        self.ai_agents = AIAgents(tenant_id=self.tenant_id)
 
     def create_assessment(self, data: Dict[str, Any]) -> int:
         return self.repo.create_assessment(data)

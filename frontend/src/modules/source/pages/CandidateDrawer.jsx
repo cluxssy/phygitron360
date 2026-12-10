@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   X, MapPin, Mail, Phone, Briefcase, Clock,
   Zap, Shield, MessageSquare, CheckCircle,
@@ -39,7 +39,7 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
   const [loadingProfile, setLoadingProfile] = useState(false);
   const { hasPermission } = useAuth();
   useEscapeClose(() => {
-    if (resumeViewerUrl) {
+    if (resumeOpen) {
       closeResumeViewer();
     } else if (showOfferForm) {
       setShowOfferForm(false);
@@ -129,6 +129,13 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
   // Resume viewer state
   const [resumeViewerUrl, setResumeViewerUrl] = useState(null);
   const [loadingResume, setLoadingResume] = useState(false);
+  const [resumeOpen, setResumeOpen] = useState(false);
+  const [resumeText, setResumeText] = useState('');
+  const [resumeError, setResumeError] = useState('');
+  const previewAbort = useRef(null);
+  const previewObjectUrl = useRef(null);
+  const previewCloseButton = useRef(null);
+  const previewTrigger = useRef(null);
 
   // Assessments state
   const [assessmentResults, setAssessmentResults] = useState([]);
@@ -162,8 +169,8 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
   const prefTotalCount = activeRoleFit?.preferred_total ?? candidate?.preferred_total ?? fitData?.preferred_total ?? 0;
 
   // Strictly (matched / total) * 100
-  const critScore = critTotalCount > 0 
-    ? Math.round((critMatchedCount / critTotalCount) * 100) 
+  const critScore = critTotalCount > 0
+    ? Math.round((critMatchedCount / critTotalCount) * 100)
     : (activeRoleFit?.critical_score != null ? Math.round(activeRoleFit.critical_score) : null);
   const reqScore = reqTotalCount > 0 
     ? Math.round((reqMatchedCount / reqTotalCount) * 100) 
@@ -171,6 +178,8 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
   const prefScore = prefTotalCount > 0 
     ? Math.round((prefMatchedCount / prefTotalCount) * 100) 
     : (activeRoleFit?.preferred_score != null ? Math.round(activeRoleFit.preferred_score) : null);
+  const eduScore = activeRoleFit?.education_score != null ? Math.round(activeRoleFit.education_score) : (fitData?.education_score != null ? Math.round(fitData.education_score) : null);
+  const expScore = activeRoleFit?.experience_score != null ? Math.round(activeRoleFit.experience_score) : (fitData?.experience_score != null ? Math.round(fitData.experience_score) : null);
 
   const matchedSkills = activeRoleFit ? (activeRoleFit?.matched_skills || fitData?.matched || []) : [];
   const missingSkills = activeRoleFit ? (activeRoleFit?.missing_skills || fitData?.missing || []) : [];
@@ -249,43 +258,66 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
     }
   };
 
-  const viewResume = async () => {
+  const clearPreviewResources = () => {
+    previewAbort.current?.abort();
+    previewAbort.current = null;
+    if (previewObjectUrl.current) URL.revokeObjectURL(previewObjectUrl.current);
+    previewObjectUrl.current = null;
+  };
+  const viewResume = async (event) => {
+    previewTrigger.current = event?.currentTarget || document.activeElement;
+    clearPreviewResources();
+    const controller = new AbortController();
+    previewAbort.current = controller;
+    setResumeOpen(true);
+    setResumeViewerUrl(null);
+    setResumeText('');
+    setResumeError('');
     setLoadingResume(true);
     try {
-      const response = await fetch(`/api/source/candidates/${data.id}/resume`, {
-        credentials: 'include',
+      const response = await fetch(`/api/source/candidates/${data.id}/resume-preview`, {
+        credentials: 'include', signal: controller.signal,
       });
-      if (!response.ok) throw new Error();
-      const blob = await response.blob();
-      const raw = data.resume_path?.toLowerCase() || '';
-      let mimeType = response.headers.get('content-type') || 'application/pdf';
-      if (raw.endsWith('.pdf')) {
-        mimeType = 'application/pdf';
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        throw new Error(typeof error.detail === 'string' ? error.detail : 'Unable to preview this resume. Download the original if needed.');
       }
-      const pdfBlob = new Blob([blob], { type: mimeType });
-      if (resumeViewerUrl) {
-        URL.revokeObjectURL(resumeViewerUrl);
+      if ((response.headers.get('content-type') || '').includes('application/pdf')) {
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        const url = URL.createObjectURL(blob);
+        previewObjectUrl.current = url;
+        setResumeViewerUrl(url);
+      } else {
+        const text = await response.text();
+        if (!controller.signal.aborted) setResumeText(text);
       }
-      const objectUrl = URL.createObjectURL(pdfBlob);
-      setResumeViewerUrl(objectUrl);
-    } catch {
-      toast.error('Failed to load resume');
+    } catch (error) {
+      if (!controller.signal.aborted) setResumeError(error.message || 'Unable to load resume');
     } finally {
-      setLoadingResume(false);
+      if (!controller.signal.aborted) setLoadingResume(false);
     }
   };
-
   const closeResumeViewer = () => {
-    if (resumeViewerUrl) URL.revokeObjectURL(resumeViewerUrl);
+    clearPreviewResources();
+    setResumeOpen(false);
+    setLoadingResume(false);
     setResumeViewerUrl(null);
+    setResumeText('');
+    setResumeError('');
+    previewTrigger.current?.focus();
   };
-
-  // Cleanup blob URL on unmount
   useEffect(() => {
-    return () => {
-      if (resumeViewerUrl) URL.revokeObjectURL(resumeViewerUrl);
-    };
-  }, [resumeViewerUrl]);
+    if (resumeOpen) previewCloseButton.current?.focus();
+  }, [resumeOpen]);
+  useEffect(() => {
+    setResumeOpen(false);
+    setLoadingResume(false);
+    setResumeViewerUrl(null);
+    setResumeText('');
+    setResumeError('');
+    return () => clearPreviewResources();
+  }, [candidate?.id]);
 
   // ── Send invite ──────────────────────────────────────────────────────────
   const handleInvite = async (e) => {
@@ -882,7 +914,7 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
                 </section>
 
                 {/* ATS Role-Fit Analysis - Strictly rendered when a specific job role is selected */}
-                {Boolean(activeEvalRoleId) && Boolean(activeRoleFit) && (critScore != null || reqScore != null || prefScore != null || matchedSkills.length > 0 || missingSkills.length > 0) && (
+                {Boolean(activeEvalRoleId) && Boolean(activeRoleFit) && (critScore != null || reqScore != null || prefScore != null || eduScore != null || expScore != null || matchedSkills.length > 0 || missingSkills.length > 0) && (
                   <section className="space-y-3">
                     <SectionLabel 
                       icon={<Target size={13} />} 
@@ -891,7 +923,7 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
                     />
                     
                     {/* Score Cards Grid */}
-                    <div className="grid grid-cols-3 gap-2.5">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                       {/* Critical Score Card */}
                       <div className="glass-panel p-3.5 flex flex-col justify-between border-white/10 bg-white/[0.02]">
                         <div className="flex items-center justify-between">
@@ -903,7 +935,7 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
                           )}
                         </div>
                         <div className="flex items-baseline gap-2 mt-2">
-                          <span className={`text-2xl font-black ${critScore >= 70 ? 'text-violet-400' : critScore >= 40 ? 'text-amber-400' : 'text-rose-400'}`}>
+                          <span className={`text-2xl font-black ${critScore >= 70 ? 'text-violet-400' : critScore >= 40 ? 'text-amber-400' : critScore != null ? 'text-rose-400' : 'text-slate-400'}`}>
                             {critScore != null ? `${Math.round(critScore)}%` : '—'}
                           </span>
                         </div>
@@ -957,6 +989,42 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
                           <div
                             className={`h-full rounded-full transition-all duration-500 ${prefScore >= 70 ? 'bg-emerald-400' : prefScore >= 40 ? 'bg-teal-400' : 'bg-slate-400'}`}
                             style={{ width: `${Math.min(prefScore || 0, 100)}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Education Score Card */}
+                      <div className="glass-panel p-3.5 flex flex-col justify-between border-white/10 bg-white/[0.02]">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-black uppercase tracking-widest text-sky-300">Education</span>
+                        </div>
+                        <div className="flex items-baseline gap-2 mt-2">
+                          <span className={`text-2xl font-black ${eduScore >= 70 ? 'text-emerald-400' : eduScore != null ? 'text-rose-400' : 'text-slate-400'}`}>
+                            {eduScore != null ? `${eduScore}%` : '—'}
+                          </span>
+                        </div>
+                        <div className="w-full bg-white/5 h-1.5 rounded-full overflow-hidden mt-3">
+                          <div
+                            className={`h-full rounded-full transition-all duration-500 ${eduScore >= 70 ? 'bg-emerald-400' : 'bg-rose-400'}`}
+                            style={{ width: `${Math.min(eduScore || 0, 100)}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Experience Score Card */}
+                      <div className="glass-panel p-3.5 flex flex-col justify-between border-white/10 bg-white/[0.02]">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-black uppercase tracking-widest text-violet-300">Experience</span>
+                        </div>
+                        <div className="flex items-baseline gap-2 mt-2">
+                          <span className={`text-2xl font-black ${expScore >= 70 ? 'text-emerald-400' : expScore >= 40 ? 'text-amber-400' : expScore != null ? 'text-rose-400' : 'text-slate-400'}`}>
+                            {expScore != null ? `${expScore}%` : '—'}
+                          </span>
+                        </div>
+                        <div className="w-full bg-white/5 h-1.5 rounded-full overflow-hidden mt-3">
+                          <div
+                            className={`h-full rounded-full transition-all duration-500 ${expScore >= 70 ? 'bg-emerald-400' : expScore >= 40 ? 'bg-amber-400' : 'bg-rose-400'}`}
+                            style={{ width: `${Math.min(expScore || 0, 100)}%` }}
                           />
                         </div>
                       </div>
@@ -1443,11 +1511,13 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
       )}
 
       {/* ── RESUME VIEWER MODAL ── */}
-      {(resumeViewerUrl || loadingResume) && (
+      {resumeOpen && (
         <div
-          className="fixed inset-0 z-[130] flex flex-col bg-black/80 backdrop-blur-sm"
+          className="fixed inset-0 z-[130] flex items-center justify-center bg-black/70 p-3 sm:p-8"
+          role="presentation"
           onClick={closeResumeViewer}
         >
+          <section role="dialog" aria-modal="true" aria-labelledby="resume-preview-title" className="flex flex-col w-full max-w-6xl h-[90vh] bg-white rounded-2xl shadow-2xl overflow-hidden" onClick={e => e.stopPropagation()}>
           {/* Header bar */}
           <div
             className="shrink-0 flex items-center justify-between px-6 py-4 bg-[#0d0d1a] border-b border-white/10"
@@ -1455,7 +1525,7 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
           >
             <div className="flex items-center gap-3">
               <FileText size={16} className="text-primary" />
-              <span className="text-sm font-black uppercase tracking-widest text-white/70">
+              <span id="resume-preview-title" className="text-sm font-black uppercase tracking-widest text-white/70">
                 {data?.full_name ? `${data.full_name} — Resume` : 'Resume'}
               </span>
             </div>
@@ -1470,6 +1540,8 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
               <button
                 type="button"
                 onClick={closeResumeViewer}
+                ref={previewCloseButton}
+                aria-label="Close resume preview"
                 className="p-2 rounded-xl text-white/40 hover:text-white hover:bg-white/5 transition-colors"
               >
                 <X size={20} />
@@ -1478,21 +1550,29 @@ export default function CandidateDrawer({ candidate, jobRoles, roleId, onClose, 
           </div>
 
           {/* Viewer body */}
-          <div className="flex-1 overflow-hidden" onClick={e => e.stopPropagation()}>
+          <div className="flex-1 min-h-0 overflow-auto bg-gray-100" onClick={e => e.stopPropagation()}>
             {loadingResume ? (
-              <div className="flex flex-col items-center justify-center h-full gap-3 text-white/40">
+              <div className="flex flex-col items-center justify-center h-full gap-3 text-gray-600">
                 <Loader2 size={32} className="animate-spin text-primary" />
                 <span className="text-xs font-bold uppercase tracking-widest">Loading resume…</span>
               </div>
-            ) : (
+            ) : resumeError ? (
+              <div className="p-8 text-center text-gray-700" role="alert">{resumeError}</div>
+            ) : resumeViewerUrl ? (
               <iframe
                 src={resumeViewerUrl}
                 title="Resume Viewer"
                 className="w-full h-full border-0"
                 style={{ background: '#fff' }}
               />
+            ) : (
+              <div className="max-w-4xl mx-auto bg-white my-5 p-6 sm:p-10 shadow-sm text-gray-800">
+                <p className="mb-5 text-xs text-gray-500">Text preview · Download the original for its exact formatting.</p>
+                <pre className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed">{resumeText}</pre>
+              </div>
             )}
           </div>
+          </section>
         </div>
       )}
     </>

@@ -12,7 +12,7 @@ class GradingService:
     def __init__(self, tenant_id: str = 'public'):
         self.tenant_id = tenant_id
         self.repo = AssessmentRepository(tenant_id=tenant_id)
-        self.ai_agents = AIAgents()
+        self.ai_agents = AIAgents(tenant_id=self.tenant_id)
 
     async def grade_submission(self, assessment_id: int, user_id: int, answers: Dict[str, Any], time_taken: int = 0, proctoring_events: list = []) -> Dict[str, Any]:
         """Automatically grade an assessment using AI for written/coding parts."""

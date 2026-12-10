@@ -390,7 +390,8 @@ class AIService:
     - Offline rule-based fallback parser
     """
 
-    def __init__(self):
+    def __init__(self, tenant_id=None):
+        self.tenant_id = tenant_id
         self.provider = os.getenv("AI_PROVIDER", "mock").lower()
         # Primary Gemini model
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
@@ -514,6 +515,10 @@ class AIService:
 
     async def generate_json(self, prompt: str, system_prompt: str = "", provider_override: str = None) -> dict:
         provider = provider_override or self.provider
+        from .gateway import enabled, infer
+        if enabled() and provider != "mock":
+            import asyncio
+            return await asyncio.to_thread(infer, self.tenant_id, provider, prompt, system_prompt, _parse_json_from_llm, self.gemini_api_key, self.groq_api_key)
 
         if provider == "mock":
             return self._mock_json_response(prompt)
@@ -651,6 +656,10 @@ class AIService:
             raise InterruptedError("Job paused or cancelled")
 
         provider = provider_override or os.getenv("BULK_AI_PROVIDER", self.provider)
+        from .gateway import enabled, infer
+        if enabled() and provider != "mock":
+            if is_active_fn and not is_active_fn(): raise InterruptedError("Job paused or cancelled")
+            return infer(self.tenant_id, provider, prompt, system_prompt, _parse_json_from_llm, self.gemini_api_key, self.groq_api_key)
 
         # ── Groq ─────────────────────────────────────────────────────────────
         if provider == "groq":

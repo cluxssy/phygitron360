@@ -1,3 +1,4 @@
+import CareersPage from "./modules/source/pages/CareersPage";
 import React, { useEffect, useState } from 'react';
 import { Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth } from './core/auth/AuthContext';
@@ -33,11 +34,7 @@ import UserJourney from './modules/forge/pages/UserJourney';
 import TraineeDashboard from './modules/trainee/pages/TraineeDashboard';
 import LexAIDashboard from './modules/lexai/pages/LexAIDashboard';
 
-function getFirstAllowedRoute(hasPermission, user) {
-  const roles = (user?.roles || [user?.role])
-    .filter(Boolean)
-    .map((r) => String(r).toLowerCase());
-  if (roles.includes('super_admin') || roles.includes('superadmin')) return '/superadmin';
+function getFirstAllowedRoute(hasPermission) {
   if (hasPermission?.('module.deploy.access')) return '/deploy';
   if (hasPermission?.('module.source.access')) return '/source';
   if (hasPermission?.('module.forge.access')) return '/forge';
@@ -46,7 +43,7 @@ function getFirstAllowedRoute(hasPermission, user) {
   return '/';
 }
 
-function ProtectedRoute({ children, requiredPermission, requiredModule, blockSuperAdmin = false }) {
+function ProtectedRoute({ children, requiredPermission, requiredModule }) {
   const { user, loading, hasPermission } = useAuth();
   
   if (loading) {
@@ -62,22 +59,13 @@ function ProtectedRoute({ children, requiredPermission, requiredModule, blockSup
     return <Navigate to="/force-change-password" replace />;
   }
 
-  const roles = (user?.roles || [user?.role])
-    .filter(Boolean)
-    .map((r) => String(r).toLowerCase());
-  const isSuperAdmin = roles.includes('super_admin') || roles.includes('superadmin');
-
-  if (isSuperAdmin && (requiredModule || blockSuperAdmin)) {
-    return <Navigate to="/superadmin" replace />;
-  }
-
   if (requiredPermission && !hasPermission(requiredPermission)) {
-    const fallback = getFirstAllowedRoute(hasPermission, user);
+    const fallback = getFirstAllowedRoute(hasPermission);
     return <Navigate to={fallback} replace />;
   }
 
   if (requiredModule && !hasPermission(`module.${requiredModule}.access`)) {
-    const fallback = getFirstAllowedRoute(hasPermission, user);
+    const fallback = getFirstAllowedRoute(hasPermission);
     return <Navigate to={fallback} replace />;
   }
   
@@ -85,7 +73,7 @@ function ProtectedRoute({ children, requiredPermission, requiredModule, blockSup
 }
 
 function AdminGate() {
-  const { user, hasRole, hasPermission } = useAuth();
+  const { hasRole, hasPermission } = useAuth();
 
   // super_admin is a platform role — no seeded permission equivalent exists
   if (hasRole(['super_admin'])) {
@@ -98,7 +86,7 @@ function AdminGate() {
   }
 
   // Fallback for managers or others who shouldn't be in the admin workspace
-  const fallback = getFirstAllowedRoute(hasPermission, user);
+  const fallback = getFirstAllowedRoute(hasPermission);
   return <Navigate to={fallback} replace />;
 }
 
@@ -113,7 +101,7 @@ function PublicRoute({ children }) {
     if (user.password_must_change) {
       return <Navigate to="/force-change-password" replace />;
     }
-    return <Navigate to={getFirstAllowedRoute(hasPermission, user)} replace />;
+    return <Navigate to={getFirstAllowedRoute(hasPermission)} replace />;
   }
 
   return children;
@@ -126,6 +114,7 @@ export default function App() {
         <Toaster position="top-right" />
 
         <Routes>
+          <Route path="/careers/:slug" element={<CareersPage />} />
           {/* Landing & Auth */}
           <Route path="/" element={<PublicRoute><LandingPage /></PublicRoute>} />
           <Route path="/forgot-password" element={<PublicRoute><ForgotPasswordPage /></PublicRoute>} />
@@ -287,7 +276,7 @@ export default function App() {
           <Route 
             path="/trainee" 
             element={
-              <ProtectedRoute blockSuperAdmin>
+              <ProtectedRoute>
                 <TraineeDashboard />
               </ProtectedRoute>
             } 

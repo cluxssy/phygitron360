@@ -926,7 +926,7 @@ export default function ResumeRepo({ onBulkUpload, onViewProfile }) {
   const handleApplyBulkTags = async (e) => {
     e.preventDefault();
     if (selected.size === 0) return;
-    if (bulkSelectedJobTags.length === 0 && bulkSelectedManualTags.length === 0) {
+    if (bulkTagAction !== 'clear' && bulkSelectedJobTags.length === 0 && bulkSelectedManualTags.length === 0) {
       toast.error('Please select at least one Job Role tag or Manual tag');
       return;
     }
@@ -935,8 +935,8 @@ export default function ResumeRepo({ onBulkUpload, onViewProfile }) {
     try {
       const res = await api.post('/source/candidates/bulk-tag', {
         candidate_ids: Array.from(selected),
-        tags: bulkSelectedJobTags,
-        manual_tags: bulkSelectedManualTags,
+        tags: bulkTagAction === 'clear' ? [] : bulkSelectedJobTags,
+        manual_tags: bulkTagAction === 'clear' ? [] : bulkSelectedManualTags,
         action: bulkTagAction
       });
 
@@ -1682,7 +1682,7 @@ export default function ResumeRepo({ onBulkUpload, onViewProfile }) {
                                   onViewProfile?.(c);
                                 }}
                               >
-                                {c.name || c.full_name || getCandidateName(c)}
+                                {c.name || c.full_name || getCandidateName(c)} <span className="text-xs text-violet-700 ml-2">{c.intake_source || "Manual"}</span>
                               </span>
                             </div>
                             
@@ -2186,10 +2186,30 @@ export default function ResumeRepo({ onBulkUpload, onViewProfile }) {
                   >
                     - Remove Tag(s)
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setBulkTagAction('clear')}
+                    style={bulkTagAction === 'clear' ? { color: '#ffffff', backgroundColor: '#d97706', borderColor: '#d97706' } : undefined}
+                    className={`flex-1 py-1.5 px-2 text-xs font-semibold rounded-lg border transition-all ${
+                      bulkTagAction === 'clear'
+                        ? 'bg-amber-600 !text-white border-amber-600'
+                        : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    Move to General Pool
+                  </button>
                 </div>
               </div>
 
-              {/* Tags Selector */}
+              {bulkTagAction === 'clear' ? (
+                <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 text-xs text-slate-700 space-y-1.5">
+                  <p className="font-bold text-slate-900 m-0">Remove all tags & move to General Pool</p>
+                  <p className="text-slate-600 m-0">
+                    This will clear all Job Role tags and Manual tags from the <strong>{selected.size}</strong> selected resume(s) so they appear in the <strong>General Pool</strong>.
+                  </p>
+                </div>
+              ) : (
+              /* Tags Selector */
               <div className="flex flex-col gap-3">
                 {/* 1. Job Role Tags */}
                 <div className="p-3 bg-purple-50/50 rounded-xl border border-purple-100 flex flex-col gap-2">
@@ -2298,6 +2318,7 @@ export default function ResumeRepo({ onBulkUpload, onViewProfile }) {
                   )}
                 </div>
               </div>
+              )}
 
               <div className="flex justify-end gap-2.5 mt-2 pt-3 border-t border-gray-100">
                 <button 
@@ -2309,11 +2330,12 @@ export default function ResumeRepo({ onBulkUpload, onViewProfile }) {
                 </button>
                 <button 
                   type="submit" 
-                  disabled={isSubmittingBulkTags || (bulkSelectedJobTags.length === 0 && bulkSelectedManualTags.length === 0)}
-                  className="bg-purple-600 hover:bg-purple-700 text-white font-semibold py-2 px-4 rounded-xl text-xs transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                  disabled={isSubmittingBulkTags || (bulkTagAction !== 'clear' && bulkSelectedJobTags.length === 0 && bulkSelectedManualTags.length === 0)}
+                  style={{ color: '#ffffff', backgroundColor: bulkTagAction === 'clear' ? '#d97706' : '#9333ea' }}
+                  className={`${bulkTagAction === 'clear' ? 'bg-amber-600 hover:bg-amber-700' : 'bg-purple-600 hover:bg-purple-700'} !text-white font-semibold py-2 px-4 rounded-xl text-xs transition-colors flex items-center gap-1.5 disabled:opacity-50`}
                 >
                   {isSubmittingBulkTags ? <Loader size={14} className="animate-spin" /> : <Check size={14} />}
-                  Apply Tags to {selected.size} Candidate(s)
+                  {bulkTagAction === 'clear' ? `Move ${selected.size} Resume(s) to General Pool` : `Apply Tags to ${selected.size} Candidate(s)`}
                 </button>
               </div>
             </form>

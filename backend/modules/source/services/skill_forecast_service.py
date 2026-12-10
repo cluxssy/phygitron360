@@ -1545,7 +1545,7 @@ class SkillForecastService:
 
         try:
             from backend.common.services.ai.base import AIService
-            ai = AIService()
+            ai = AIService(tenant_id=self.tenant_id)
             system_prompt = (
                 "You are a Strategic Talent Intelligence Advisor for recruiters. "
                 "Using ONLY the verified metrics in the JSON input, produce a crisp executive brief. "

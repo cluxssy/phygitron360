@@ -46,7 +46,7 @@ except ImportError:
 
 def _get_smtp_config():
     host = os.getenv("SMTP_HOST") or os.getenv("SMTP_SERVER") or "smtp.gmail.com"
-    port = int(os.getenv("SMTP_PORT", 587))
+    port = int(os.getenv("SMTP_PORT") or 587)
     user = os.getenv("SMTP_USER") or os.getenv("SMTP_USERNAME") or os.getenv("SENDER_EMAIL") or os.getenv("SMTP_SENDER") or ""
     password = os.getenv("SMTP_PASS") or os.getenv("SMTP_PASSWORD") or os.getenv("SENDER_PASSWORD") or ""
     return host, port, user, password
@@ -653,116 +653,93 @@ def send_relieving_letter_email(
 # ---------------------------------------------------------------------------
 
 def send_weekly_dashboard_email(
-    to_email,
+    to_email: str,
     recipient_name: str,
     dashboard_data: dict,
     company_name: str = "Phygitron 360",
     is_org_wide: bool = False,
-    cc_emails: Optional[list] = None,
-    department_label: Optional[str] = None,
 ) -> bool:
     """
-    Weekly Missing Hours Report (Published Every Monday)
-    Crisp email body with Total Defaulters count on top and the Pending Updates table,
-    plus the detailed Excel dashboard (.xlsx) with charts attached.
-    Supports a single `to_email` string or a list of `to_email` recipients, plus optional `cc_emails`.
+    Weekly Attendance Dashboard (Published Every Tuesday by 2:00 PM IST)
+    Includes the trailing-weeks summary table and the list of attendance defaulters.
     """
-    from datetime import datetime as _dt
-
-    to_list = [e.strip().lower() for e in (to_email if isinstance(to_email, (list, tuple)) else [to_email]) if e and str(e).strip()]
-    cc_list = [e.strip().lower() for e in (cc_emails or []) if e and str(e).strip() and e.strip().lower() not in to_list]
-    if not to_list:
-        return False
-    to_header = ", ".join(to_list)
-    cc_header = ", ".join(cc_list)
-
     rows = dashboard_data.get("rows") or []
     latest_week = dashboard_data.get("latest_week") or (rows[-1] if rows else {})
     defaulters = dashboard_data.get("defaulters") or []
 
     week_label = latest_week.get("week_label", "Current Week")
     quarter = latest_week.get("quarter", "")
-    end_date_raw = latest_week.get("end_date") or ""
-    try:
-        week_ending_str = _dt.strptime(end_date_raw, "%Y-%m-%d").strftime("%d %B %Y") if end_date_raw else week_label
-    except Exception:
-        week_ending_str = end_date_raw or week_label
+    period_str = f"{latest_week.get('start_date', '')} to {latest_week.get('end_date', '')}".strip()
+    scope_label = "Organization-Wide" if is_org_wide else "Team / Department"
 
-    total_defaulters = len(defaulters)
-    scope_label = "Organization-Wide" if is_org_wide else (f"{department_label} Department" if department_label else "Team / Department")
-
-    dept_suffix = f" [{department_label}]" if department_label and not is_org_wide else ""
-    subject = f"Weekly Missing Hours Report | Week Ending {week_ending_str}{dept_suffix} — {company_name}"
+    subject = f"Weekly Attendance Dashboard ({quarter} {week_label}) — {company_name}"
     link = os.getenv("APP_BASE_URL", "https://app.phygitron.com/deploy")
 
-    pending_ops = dashboard_data.get("pending_ops") or {}
-    edit_items = (pending_ops.get("edit_requests") or {}).get("items") or []
-    leave_items = (pending_ops.get("leave_requests") or {}).get("items") or []
-    corr_items = (pending_ops.get("attendance_corrections") or {}).get("items") or []
-
-    edit_count = (pending_ops.get("edit_requests") or {}).get("count", len(edit_items))
-    leave_count = (pending_ops.get("leave_requests") or {}).get("count", len(leave_items))
-    corr_count = (pending_ops.get("attendance_corrections") or {}).get("count", len(corr_items))
-
-    # Top 4-Card Executive KPI Strip
-    def_color = "#DC2626" if total_defaulters > 0 else "#059669"
-    edit_color = "#7C3AED" if edit_count > 0 else "#059669"
-    leave_color = "#D97706" if leave_count > 0 else "#059669"
-    corr_color = "#0891B2" if corr_count > 0 else "#059669"
-
-    top_count_html = f"""
-    <p style="font-size: 12px; font-weight: 700; color: #64748B; text-transform: uppercase; letter-spacing: 0.05em; margin: 0 0 8px 0;">
-        {scope_label} &bull; Week Ending {week_ending_str}
-    </p>
-    <table style="width: 100%; border-collapse: separate; border-spacing: 8px 0; margin: 0 -8px 20px -8px;">
-        <tr>
-            <td style="width: 25%; background: #FEF2F2; border: 1px solid #FECACA; border-radius: 8px; padding: 12px; text-align: center;">
-                <div style="font-size: 22px; font-weight: 800; color: {def_color};">{total_defaulters}</div>
-                <div style="font-size: 11px; font-weight: 700; color: #475569; text-transform: uppercase; margin-top: 2px;">Total Defaulters</div>
-            </td>
-            <td style="width: 25%; background: #F5F3FF; border: 1px solid #DDD6FE; border-radius: 8px; padding: 12px; text-align: center;">
-                <div style="font-size: 22px; font-weight: 800; color: {edit_color};">{edit_count}</div>
-                <div style="font-size: 11px; font-weight: 700; color: #475569; text-transform: uppercase; margin-top: 2px;">Pending Edits</div>
-            </td>
-            <td style="width: 25%; background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 8px; padding: 12px; text-align: center;">
-                <div style="font-size: 22px; font-weight: 800; color: {leave_color};">{leave_count}</div>
-                <div style="font-size: 11px; font-weight: 700; color: #475569; text-transform: uppercase; margin-top: 2px;">Pending Leaves</div>
-            </td>
-            <td style="width: 25%; background: #ECFEFF; border: 1px solid #A5F3FC; border-radius: 8px; padding: 12px; text-align: center;">
-                <div style="font-size: 22px; font-weight: 800; color: {corr_color};">{corr_count}</div>
-                <div style="font-size: 11px; font-weight: 700; color: #475569; text-transform: uppercase; margin-top: 2px;">Pending Corrections</div>
-            </td>
+    # Build Weekly Dashboard HTML Table
+    table_rows_html = ""
+    for idx, r in enumerate(rows):
+        bg = "#FFFDF5" if idx % 2 == 0 else "#FFFFFF"
+        missing_val = r.get("attendance_missing", 0)
+        missing_style = "color: #DC2626; font-weight: 700;" if missing_val > 0 else "color: #059669; font-weight: 600;"
+        table_rows_html += f"""
+        <tr style="background: {bg};">
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; color: #1E293B; font-weight: 600;">{r.get('quarter', '')}</td>
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; color: #1E293B; font-weight: 600;">{r.get('week_label', '')}</td>
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; color: #334155; text-align: right;">{r.get('total_employees', 0)}</td>
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; color: #334155; text-align: right;">{r.get('leave_applied', 0)}</td>
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; color: #0F766E; font-weight: 600; text-align: right;">{r.get('attendance_logged', 0)}</td>
+            <td style="padding: 9px 10px; border: 1px solid #CBD5E1; font-size: 13px; text-align: right; {missing_style}">{missing_val}</td>
         </tr>
+        """
+
+    dashboard_table_html = f"""
+    <p style="font-size: 12px; font-weight: 700; color: #475569; text-transform: uppercase; letter-spacing: 0.05em; margin: 16px 0 8px 0;">
+        Weekly Dashboard — Published Every Tuesday by 2:00 PM IST ({scope_label})
+    </p>
+    <table style="width: 100%; border-collapse: collapse; margin-bottom: 22px;">
+        <thead>
+            <tr style="background: #0F172A; color: #FFFFFF;">
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: left;">Q of Year</th>
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: left;">Week of Year</th>
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: right;">Total Employees</th>
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: right;">Leave Applied</th>
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: right;">Attendance Logged</th>
+                <th style="padding: 10px; border: 1px solid #0F172A; font-size: 12px; text-align: right;">Attendance Missing</th>
+            </tr>
+        </thead>
+        <tbody>
+            {table_rows_html}
+        </tbody>
     </table>
     """
 
-    # 1. Crisp Pending Updates Table (S. No. | Employee Name | Team | Missing Hours)
+    # Build Defaulters Section
     if defaulters:
         def_rows_html = ""
-        for idx, d in enumerate(defaulters, 1):
-            row_bg = "#F8FAFC" if idx % 2 == 0 else "#FFFFFF"
+        for d in defaulters:
+            dates_str = ", ".join(d.get("missing_dates") or []) or "—"
             team_str = d.get("team") or "—"
-            missing_days = d.get("missing_days", 0)
-            status_text = f"Not Submitted ({missing_days}d)" if missing_days else "Not Submitted"
             def_rows_html += f"""
-            <tr style="background: {row_bg};">
-                <td style="padding: 8px 12px; border: 1px solid #BAE6FD; font-size: 13px; color: #1E293B; text-align: center;">{idx}</td>
-                <td style="padding: 8px 12px; border: 1px solid #BAE6FD; font-size: 13px; color: #0F172A; font-weight: 600;">{d.get('name')}</td>
-                <td style="padding: 8px 12px; border: 1px solid #BAE6FD; font-size: 13px; color: #334155;">{team_str}</td>
-                <td style="padding: 8px 12px; border: 1px solid #BAE6FD; font-size: 13px; color: #B91C1C; font-weight: 600;">{status_text}</td>
+            <tr>
+                <td style="padding: 8px 10px; border: 1px solid #E2E8F0; font-size: 13px; color: #1E293B; font-weight: 600;">{d.get('name')}</td>
+                <td style="padding: 8px 10px; border: 1px solid #E2E8F0; font-size: 12px; color: #64748B;">{d.get('code')}</td>
+                <td style="padding: 8px 10px; border: 1px solid #E2E8F0; font-size: 12px; color: #475569;">{team_str}</td>
+                <td style="padding: 8px 10px; border: 1px solid #E2E8F0; font-size: 12px; color: #DC2626; font-weight: 700; text-align: center;">{d.get('missing_days', 0)}</td>
+                <td style="padding: 8px 10px; border: 1px solid #E2E8F0; font-size: 12px; color: #475569;">{dates_str}</td>
             </tr>
             """
-        table_html = f"""
-        <p style="font-size: 14px; font-weight: 700; color: #1E293B; margin: 14px 0 8px 0;">
-            1. Missing Working Hours &ndash; Week Ending {week_ending_str}
+        defaulters_html = f"""
+        <p style="font-size: 12px; font-weight: 700; color: #B91C1C; text-transform: uppercase; letter-spacing: 0.05em; margin: 18px 0 8px 0;">
+            Defaulters — Missing Attendance ({week_label}: {period_str})
         </p>
-        <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px;">
+        <table style="width: 100%; border-collapse: collapse; margin-bottom: 20px;">
             <thead>
-                <tr style="background: #0891B2; color: #FFFFFF;">
-                    <th style="padding: 9px 12px; border: 1px solid #0891B2; font-size: 12px; text-align: center; width: 64px;">S. No.</th>
-                    <th style="padding: 9px 12px; border: 1px solid #0891B2; font-size: 12px; text-align: left;">Employee Name</th>
-                    <th style="padding: 9px 12px; border: 1px solid #0891B2; font-size: 12px; text-align: left;">Team</th>
-                    <th style="padding: 9px 12px; border: 1px solid #0891B2; font-size: 12px; text-align: left;">Missing Hours</th>
+                <tr style="background: #FEF2F2; color: #991B1B;">
+                    <th style="padding: 8px 10px; border: 1px solid #FECACA; font-size: 12px; text-align: left;">Employee Name</th>
+                    <th style="padding: 8px 10px; border: 1px solid #FECACA; font-size: 12px; text-align: left;">Code</th>
+                    <th style="padding: 8px 10px; border: 1px solid #FECACA; font-size: 12px; text-align: left;">Team</th>
+                    <th style="padding: 8px 10px; border: 1px solid #FECACA; font-size: 12px; text-align: center;">Missing Days</th>
+                    <th style="padding: 8px 10px; border: 1px solid #FECACA; font-size: 12px; text-align: left;">Dates</th>
                 </tr>
             </thead>
             <tbody>
@@ -771,181 +748,54 @@ def send_weekly_dashboard_email(
         </table>
         """
     else:
-        table_html = build_info_box_html(
-            f"<strong>Zero Defaulters:</strong> All employees logged their working hours or had approved leave/holidays for the week ending {week_ending_str}.",
+        defaulters_html = build_info_box_html(
+            f"<strong>Zero Defaulters:</strong> All employees in {scope_label.lower()} logged attendance or had approved leave/holidays for {week_label} ({period_str}).",
             border_color="#10B981",
         )
 
-    # 2. Pending Profile Edit Requests
-    edit_html = ""
-    if edit_items:
-        edit_rows_html = ""
-        for idx, it in enumerate(edit_items, 1):
-            row_bg = "#FAF5FF" if idx % 2 == 0 else "#FFFFFF"
-            edit_rows_html += f"""
-            <tr style="background: {row_bg};">
-                <td style="padding: 7px 10px; border: 1px solid #DDD6FE; font-size: 12px; text-align: center;">{idx}</td>
-                <td style="padding: 7px 10px; border: 1px solid #DDD6FE; font-size: 12px; font-weight: 600; color: #1E293B;">{it.get('employee_name')}</td>
-                <td style="padding: 7px 10px; border: 1px solid #DDD6FE; font-size: 12px; color: #475569;">{it.get('team', '—')}</td>
-                <td style="padding: 7px 10px; border: 1px solid #DDD6FE; font-size: 12px; color: #334155;">{it.get('fields', 'Profile Details')}</td>
-                <td style="padding: 7px 10px; border: 1px solid #DDD6FE; font-size: 12px; font-weight: 600; color: #6D28D9;">{it.get('actionee', 'Org Admin / HR')}</td>
-            </tr>
-            """
-        edit_html = f"""
-        <p style="font-size: 14px; font-weight: 700; color: #5B21B6; margin: 14px 0 8px 0;">
-            2. Pending Profile Edit Requests ({edit_count})
-        </p>
-        <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px;">
-            <thead>
-                <tr style="background: #6D28D9; color: #FFFFFF;">
-                    <th style="padding: 8px 10px; border: 1px solid #6D28D9; font-size: 11px; text-align: center; width: 54px;">S. No.</th>
-                    <th style="padding: 8px 10px; border: 1px solid #6D28D9; font-size: 11px; text-align: left;">Employee</th>
-                    <th style="padding: 8px 10px; border: 1px solid #6D28D9; font-size: 11px; text-align: left;">Team</th>
-                    <th style="padding: 8px 10px; border: 1px solid #6D28D9; font-size: 11px; text-align: left;">Requested Fields</th>
-                    <th style="padding: 8px 10px; border: 1px solid #6D28D9; font-size: 11px; text-align: left;">Actionee</th>
-                </tr>
-            </thead>
-            <tbody>{edit_rows_html}</tbody>
-        </table>
-        """
-
-    # 3. Pending Leave Requests
-    leave_html = ""
-    if leave_items:
-        leave_rows_html = ""
-        for idx, it in enumerate(leave_items, 1):
-            row_bg = "#FFFBEB" if idx % 2 == 0 else "#FFFFFF"
-            period_l = f"{it.get('leave_type', 'Leave')} ({it.get('start_date', '')} to {it.get('end_date', '')})"
-            leave_rows_html += f"""
-            <tr style="background: {row_bg};">
-                <td style="padding: 7px 10px; border: 1px solid #FDE68A; font-size: 12px; text-align: center;">{idx}</td>
-                <td style="padding: 7px 10px; border: 1px solid #FDE68A; font-size: 12px; font-weight: 600; color: #1E293B;">{it.get('employee_name')}</td>
-                <td style="padding: 7px 10px; border: 1px solid #FDE68A; font-size: 12px; color: #334155;">{period_l}</td>
-                <td style="padding: 7px 10px; border: 1px solid #FDE68A; font-size: 12px; text-align: center; color: #334155;">{it.get('duration_days', 1)}d</td>
-                <td style="padding: 7px 10px; border: 1px solid #FDE68A; font-size: 12px; font-weight: 600; color: #B45309;">{it.get('actionee', 'Org Admin / HR')}</td>
-            </tr>
-            """
-        leave_html = f"""
-        <p style="font-size: 14px; font-weight: 700; color: #B45309; margin: 14px 0 8px 0;">
-            3. Pending Leave Approvals ({leave_count})
-        </p>
-        <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px;">
-            <thead>
-                <tr style="background: #D97706; color: #FFFFFF;">
-                    <th style="padding: 8px 10px; border: 1px solid #D97706; font-size: 11px; text-align: center; width: 54px;">S. No.</th>
-                    <th style="padding: 8px 10px; border: 1px solid #D97706; font-size: 11px; text-align: left;">Employee</th>
-                    <th style="padding: 8px 10px; border: 1px solid #D97706; font-size: 11px; text-align: left;">Leave Details</th>
-                    <th style="padding: 8px 10px; border: 1px solid #D97706; font-size: 11px; text-align: center;">Days</th>
-                    <th style="padding: 8px 10px; border: 1px solid #D97706; font-size: 11px; text-align: left;">Approver</th>
-                </tr>
-            </thead>
-            <tbody>{leave_rows_html}</tbody>
-        </table>
-        """
-
-    # 4. Pending Attendance Corrections
-    corr_html = ""
-    if corr_items:
-        corr_rows_html = ""
-        for idx, it in enumerate(corr_items, 1):
-            row_bg = "#F8FAFC" if idx % 2 == 0 else "#FFFFFF"
-            punch_str = f"{it.get('date', '')} ({it.get('clock_in', '—')} &rarr; {it.get('clock_out', '—')})"
-            corr_rows_html += f"""
-            <tr style="background: {row_bg};">
-                <td style="padding: 7px 10px; border: 1px solid #CBD5E1; font-size: 12px; text-align: center;">{idx}</td>
-                <td style="padding: 7px 10px; border: 1px solid #CBD5E1; font-size: 12px; font-weight: 600; color: #1E293B;">{it.get('employee_name')}</td>
-                <td style="padding: 7px 10px; border: 1px solid #CBD5E1; font-size: 12px; color: #334155;">{punch_str}</td>
-                <td style="padding: 7px 10px; border: 1px solid #CBD5E1; font-size: 12px; font-weight: 600; color: #0F172A;">{it.get('actionee', 'Org Admin / HR')}</td>
-            </tr>
-            """
-        corr_html = f"""
-        <p style="font-size: 14px; font-weight: 700; color: #0F172A; margin: 14px 0 8px 0;">
-            4. Pending Attendance Corrections ({corr_count})
-        </p>
-        <table style="width: 100%; border-collapse: collapse; margin-bottom: 18px;">
-            <thead>
-                <tr style="background: #0F172A; color: #FFFFFF;">
-                    <th style="padding: 8px 10px; border: 1px solid #0F172A; font-size: 11px; text-align: center; width: 54px;">S. No.</th>
-                    <th style="padding: 8px 10px; border: 1px solid #0F172A; font-size: 11px; text-align: left;">Employee</th>
-                    <th style="padding: 8px 10px; border: 1px solid #0F172A; font-size: 11px; text-align: left;">Date &amp; Requested Punch</th>
-                    <th style="padding: 8px 10px; border: 1px solid #0F172A; font-size: 11px; text-align: left;">Approver</th>
-                </tr>
-            </thead>
-            <tbody>{corr_rows_html}</tbody>
-        </table>
-        """
-
     body_html = f"""
-    {top_count_html}
-    <p style="font-size: 14px; color: #334155; margin: 0 0 10px 0;">Hi <strong>{recipient_name}</strong>,</p>
-    <p style="font-size: 14px; color: #334155; margin: 0 0 14px 0;">
-        Please find below your weekly summary of missing working hours and pending approvals in <strong>Phygitron Employee Central</strong>. A detailed Excel dashboard with charts and pending approvals is attached.
-    </p>
-    {table_html}
-    {edit_html}
-    {leave_html}
-    {corr_html}
-    <p style="font-size: 13px; color: #1E293B; margin: 14px 0 6px 0;">
-        <strong>Action Required:</strong> Defaulters must update their working hours immediately, and listed approvers/actionees should clear pending requests.
-    </p>
-    <p style="font-size: 13px; color: #475569; margin: 0 0 18px 0;">
-        Regards,<br/><strong>{company_name} HR Team</strong>
-    </p>
+    <p style="font-size: 15px; color: #334155; margin: 0 0 14px 0;">Hello <strong>{recipient_name}</strong>,</p>
+    <p style="font-size: 15px; color: #334155; margin: 0 0 16px 0;">Here is your weekly Employee Central attendance summary for <strong>{company_name}</strong> ({scope_label}) covering up to <strong>{quarter} {week_label}</strong> ({period_str}).</p>
+    {dashboard_table_html}
+    {defaulters_html}
     """
     body_html += build_cta_button_html(link, "Open Employee Central &rarr;")
 
     html_content = build_white_label_html(
-        "Weekly Operations Dashboard",
-        f"Weekly Missing Hours & Operations Dashboard | Week Ending {week_ending_str}",
+        "Weekly Attendance Dashboard",
+        f"Weekly Attendance Summary — {quarter} {week_label}",
         body_html,
-        f"{company_name} HR Team",
+        f"{company_name} HR Operations",
         link,
-        max_width=None,
     )
 
     text_lines = [
-        f"Total Defaulters: {total_defaulters} | Pending Edits: {edit_count} | Pending Leaves: {leave_count} | Pending Corrections: {corr_count}",
-        f"Weekly Missing Hours & Operations Dashboard | Week Ending {week_ending_str}",
+        f"Hello {recipient_name},",
         "",
-        f"Hi {recipient_name},",
+        f"Weekly Attendance Dashboard ({scope_label}) — {company_name}",
+        f"Latest Week: {quarter} {week_label} ({period_str})",
         "",
-        "Please find below the summary of missing working hours and pending approvals in Phygitron Employee Central.",
-        f"Pending Updates - Week Ending {week_ending_str}",
-        "",
+        "Q | Week | Total | Leave | Logged | Missing",
     ]
+    for r in rows:
+        text_lines.append(
+            f"{r.get('quarter')} | {r.get('week_label')} | {r.get('total_employees')} | "
+            f"{r.get('leave_applied')} | {r.get('attendance_logged')} | {r.get('attendance_missing')}"
+        )
+    text_lines.append("")
     if defaulters:
-        text_lines.append("S. No. | Employee Name | Team | Missing Hours")
-        for idx, d in enumerate(defaulters, 1):
-            missing_days = d.get("missing_days", 0)
-            status_text = f"Not Submitted ({missing_days}d)" if missing_days else "Not Submitted"
-            text_lines.append(f"{idx} | {d.get('name')} | {d.get('team') or '—'} | {status_text}")
+        text_lines.append(f"Defaulters ({len(defaulters)}):")
+        for d in defaulters:
+            text_lines.append(f"- {d.get('name')} ({d.get('code')}): {d.get('missing_days')} day(s) [{', '.join(d.get('missing_dates') or [])}]")
     else:
-        text_lines.append("No defaulters for the previous week.")
-    if edit_items:
-        text_lines.extend(["", f"Pending Profile Edit Requests ({edit_count}):"])
-        for it in edit_items:
-            text_lines.append(f"- {it.get('employee_name')} ({it.get('team')}): {it.get('fields')} | Actionee: {it.get('actionee')}")
-    if leave_items:
-        text_lines.extend(["", f"Pending Leave Approvals ({leave_count}):"])
-        for it in leave_items:
-            text_lines.append(f"- {it.get('employee_name')}: {it.get('leave_type')} ({it.get('start_date')} to {it.get('end_date')}) | Approver: {it.get('actionee')}")
-    if corr_items:
-        text_lines.extend(["", f"Pending Attendance Corrections ({corr_count}):"])
-        for it in corr_items:
-            text_lines.append(f"- {it.get('employee_name')}: {it.get('date')} ({it.get('clock_in')}->{it.get('clock_out')}) | Approver: {it.get('actionee')}")
-    text_lines.extend([
-        "",
-        "Action Required: Defaulters must update their working hours immediately, and listed approvers/actionees should clear pending requests.",
-        "",
-        f"Regards, {company_name} HR Team",
-    ])
+        text_lines.append("No defaulters for the latest week.")
 
     body_text = "\n".join(text_lines)
     text_content = build_white_label_text(
-        "Weekly Missing Hours Report",
-        f"Weekly Missing Hours Report | Week Ending {week_ending_str}",
+        "Weekly Attendance Dashboard",
+        f"Weekly Attendance Summary — {quarter} {week_label}",
         body_text,
-        f"{company_name} HR Team",
+        f"{company_name} HR Operations",
         link,
     )
 
@@ -959,15 +809,13 @@ def send_weekly_dashboard_email(
 
     host, _, user, _ = _get_smtp_config()
     if not all([host, user]):
-        _mock_log(f"{to_header}" + (f" (CC: {cc_header})" if cc_header else ""), subject, text_content)
+        _mock_log(to_email, subject, text_content)
         return True
 
     try:
         msg = MIMEMultipart("mixed")
         msg["From"] = user
-        msg["To"] = to_header
-        if cc_header:
-            msg["Cc"] = cc_header
+        msg["To"] = to_email
         msg["Subject"] = subject
 
         alt = MIMEMultipart("alternative")
@@ -978,7 +826,7 @@ def send_weekly_dashboard_email(
         part = MIMEBase("application", "vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         part.set_payload(excel_bytes)
         encoders.encode_base64(part)
-        scope_slug = "Org" if is_org_wide else (department_label or "Team").replace(" ", "_")
+        scope_slug = "Org" if is_org_wide else "Team"
         safe_week = f"{quarter}_{week_label}".replace(" ", "_")
         part.add_header(
             "Content-Disposition",
@@ -987,103 +835,8 @@ def send_weekly_dashboard_email(
         msg.attach(part)
 
         if not _send_via_smtp(msg):
-            _mock_log(f"{to_header}" + (f" (CC: {cc_header})" if cc_header else ""), subject, text_content)
-        return True
-    except Exception as exc:
-        logger.error(f"send_weekly_dashboard_email failed for {to_header}: {exc}")
-        return False
-
-
-def send_profile_completion_reminder_email(
-    to_email: str,
-    employee_name: str,
-    missing_fields: list,
-    company_name: str = "Phygitron 360",
-    cadence: str = "daily_new",
-    days_since_doj: Optional[int] = None,
-) -> bool:
-    """
-    Send an incomplete profile reminder email to an employee:
-    - cadence == 'daily_new': Daily reminder during the first 5 days from DOJ
-    - cadence == 'weekly_friday': Weekly Friday reminder for existing employees (>5 days from DOJ)
-    """
-    to_email = str(to_email or "").strip().lower()
-    if not to_email:
-        return False
-
-    link = os.getenv("APP_BASE_URL", "https://app.phygitron.com/deploy")
-    is_new = cadence == "daily_new"
-
-    if is_new:
-        day_label = f"Day {days_since_doj} of 5 from Joining Date" if days_since_doj is not None else "New Joiner Reminder"
-        subject = f"Action Required: Complete Your Employee Profile ({day_label}) — {company_name}"
-        intro = (
-            f"Welcome to <strong>{company_name}</strong>! Your employee profile in <strong>Phygitron Employee Central</strong> "
-            f"is currently incomplete ({day_label}). Please complete the remaining details within your first 5 days of joining."
-        )
-    else:
-        subject = f"Weekly Reminder: Complete Your Employee Profile — {company_name}"
-        intro = (
-            f"This is a weekly reminder that your employee profile in <strong>{company_name} Employee Central</strong> "
-            f"still has pending details. Please update them at your earliest convenience."
-        )
-
-    fields_html = "".join(
-        f"<li style='margin: 4px 0; color: #334155; font-size: 13px;'>{f}</li>"
-        for f in (missing_fields or [])
-    )
-    body_html = f"""
-    <p style="font-size: 15px; color: #334155; margin: 0 0 14px 0;">Hello <strong>{employee_name}</strong>,</p>
-    <p style="font-size: 14px; color: #334155; margin: 0 0 16px 0;">{intro}</p>
-    <div style="background: #FFFBEB; border: 1px solid #FDE68A; border-left: 4px solid #D97706; border-radius: 6px; padding: 14px 18px; margin: 0 0 18px 0;">
-        <p style="font-size: 13px; font-weight: 700; color: #92400E; margin: 0 0 8px 0;">
-            Pending Profile Details ({len(missing_fields or [])}):
-        </p>
-        <ul style="margin: 0; padding-left: 18px;">
-            {fields_html}
-        </ul>
-    </div>
-    """
-    body_html += build_cta_button_html(link, "Complete My Profile &rarr;")
-
-    html_content = build_white_label_html(
-        "Complete Your Profile",
-        "Profile Completion Reminder",
-        body_html,
-        f"{company_name} HR Team",
-        link,
-    )
-
-    fields_text = "\n".join(f"- {f}" for f in (missing_fields or []))
-    body_text = (
-        f"Hello {employee_name},\n\n"
-        f"Your employee profile in {company_name} Employee Central has pending details:\n"
-        f"{fields_text}\n\n"
-        f"Please log in to complete your profile: {link}"
-    )
-    text_content = build_white_label_text(
-        "Complete Your Profile",
-        "Profile Completion Reminder",
-        body_text,
-        f"{company_name} HR Team",
-        link,
-    )
-
-    host, _, user, _ = _get_smtp_config()
-    if not all([host, user]):
-        _mock_log(to_email, subject, text_content)
-        return True
-
-    try:
-        msg = MIMEMultipart("alternative")
-        msg["From"] = user
-        msg["To"] = to_email
-        msg["Subject"] = subject
-        msg.attach(MIMEText(text_content, "plain"))
-        msg.attach(MIMEText(html_content, "html"))
-        if not _send_via_smtp(msg):
             _mock_log(to_email, subject, text_content)
         return True
     except Exception as exc:
-        logger.error(f"send_profile_completion_reminder_email failed for {to_email}: {exc}")
+        logger.error(f"send_weekly_dashboard_email failed for {to_email}: {exc}")
         return False

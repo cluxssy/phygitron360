@@ -14,7 +14,7 @@ class AssignmentService:
         self.tenant_id = tenant_id
         self.repo = AssignmentRepository(tenant_id=tenant_id)
         self.assessment_repo = AssessmentRepository(tenant_id=tenant_id)
-        self.ai = AIAgents()
+        self.ai = AIAgents(tenant_id=self.tenant_id)
 
     def get_user_assignments(self, user_id: int) -> List[Dict[str, Any]]:
         return self.repo.get_user_assignments(user_id)

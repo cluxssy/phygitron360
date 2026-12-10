@@ -9,7 +9,8 @@ import {
   Edit, 
   CheckCircle2, 
   Layers,
-  Sparkles
+  Sparkles,
+  GraduationCap
 } from 'lucide-react';
 import useEscapeClose from '../../../core/hooks/useEscapeClose';
 
@@ -31,10 +32,14 @@ export default function RoleDetailsModal({
   const criticalSkills = [];
   const requiredSkills = [];
   const preferredSkills = [];
+  const seenSkills = new Set();
 
   rawSkills.forEach(s => {
     const name = s.name || s.skill || (typeof s === 'string' ? s : '');
     if (!name) return;
+    const key = name.trim().toLowerCase();
+    if (seenSkills.has(key)) return;
+    seenSkills.add(key);
     const rawLvl = (s.level || 'required').toLowerCase();
     if (rawLvl === 'critical') {
       criticalSkills.push(name);
@@ -133,6 +138,30 @@ export default function RoleDetailsModal({
                 <span className="text-gray-400 italic">No description provided for this job role.</span>
               )}
             </div>
+          </div>
+
+          {/* Education Requirements Section */}
+          <div>
+            <div className="flex items-center justify-between mb-2.5">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-gray-500 flex items-center gap-1.5">
+                <GraduationCap size={14} className="text-sky-600" /> Education Requirements
+              </h3>
+            </div>
+            {Array.isArray(role.education_requirements) && role.education_requirements.length > 0 ? (
+              <div className="flex flex-wrap gap-2">
+                {role.education_requirements.map((deg, idx) => (
+                  <span
+                    key={idx}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-sky-50/80 border border-sky-200 rounded-xl text-xs font-bold text-sky-900 shadow-2xs"
+                  >
+                    <GraduationCap size={13} className="text-sky-600" />
+                    {deg}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-gray-400 italic">No specific education requirements defined for this job role.</p>
+            )}
           </div>
 
           {/* Role Skills Section */}

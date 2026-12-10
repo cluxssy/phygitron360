@@ -43,7 +43,7 @@ class EmailService:
 
     def __init__(self, tenant_id: str = None):
         self.smtp_server = os.getenv("SMTP_HOST") or os.getenv("SMTP_SERVER") or "smtp.gmail.com"
-        self.smtp_port = int(os.getenv("SMTP_PORT", "587"))
+        self.smtp_port = int(os.getenv("SMTP_PORT") or "587")
         self.smtp_user = os.getenv("SMTP_USER") or os.getenv("SENDER_EMAIL") or ""
         self.smtp_password = os.getenv("SMTP_PASS") or os.getenv("SMTP_PASSWORD") or os.getenv("SENDER_PASSWORD") or ""
         self.sender_name = os.getenv("SENDER_NAME", "Phygitron 360")

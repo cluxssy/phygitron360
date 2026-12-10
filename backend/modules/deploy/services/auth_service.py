@@ -42,18 +42,27 @@ class AuthService:
     def login(self, username: str, password: str, tenant_id: str = 'public') -> Optional[dict]:
         username = str(username or "").strip().lower()
         user = self.repo.get_user_by_username(username, tenant_id=tenant_id)
+        
+        # If user not found in public schema, search active tenant schemas
+        if not user and tenant_id == 'public':
+            from backend.core.database import get_db_connection
+            conn = get_db_connection()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SET search_path TO public")
+                    cur.execute("SELECT id FROM tenants")
+                    tenants = cur.fetchall()
+                    for (t_id,) in tenants:
+                        candidate_user = self.repo.get_user_by_username(username, tenant_id=t_id)
+                        if candidate_user:
+                            user = candidate_user
+                            tenant_id = t_id
+                            break
+            finally:
+                conn.close()
 
         if not user:
             return None
-
-        # Root domain ('public' schema) is strictly for superadmin login only;
-        # tenant users must log in via their dedicated tenant subdomain.
-        if tenant_id == 'public':
-            raw_roles = [r.lower() for r in (user.get('roles') or []) if r]
-            if user.get('role'):
-                raw_roles.append(str(user['role']).lower())
-            if not any(r in ('super_admin', 'superadmin') for r in raw_roles):
-                return None
         
         if not user['is_active']:
             raise ValueError("Account is deactivated")

@@ -10,10 +10,7 @@ import secrets
 from datetime import datetime
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Depends, Query
-from pydantic import BaseModel
-
-from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi import APIRouter, HTTPException, Depends, Query, UploadFile, File
 from pydantic import BaseModel
 
 from backend.core.dependencies import get_current_user, require_permission
@@ -33,6 +30,8 @@ class JobRoleCreate(BaseModel):
     required_skills: Optional[list] = None
     min_experience: int = 0
     folder_id: Optional[int] = None
+    education_requirements: Optional[List[str]] = None
+    careers_published: Optional[bool] = None
 
 
 class JobRoleUpdate(BaseModel):
@@ -41,6 +40,8 @@ class JobRoleUpdate(BaseModel):
     required_skills: Optional[list] = None
     min_experience: Optional[int] = None
     folder_id: Optional[int] = None
+    education_requirements: Optional[List[str]] = None
+    careers_published: Optional[bool] = None
 
 
 class ScoreFolderRequest(BaseModel):
@@ -76,6 +77,36 @@ class JobRolesBulkDeleteRequest(BaseModel):
 def get_job_service(user=Depends(get_current_user)):
     return JobService(tenant_id=user.get('tenant_id', 'public'))
 
+@router.post("/job-roles/import-preview")
+async def import_job_roles_preview(
+    files: List[UploadFile] = File(...),
+    current_user: dict = Depends(require_permission("source.jobs.manage")),
+    service: JobService = Depends(get_job_service),
+):
+    from backend.modules.source.services.job_import import MAX_BYTES, read_job_document, extract_role_drafts
+    if not 1 <= len(files) <= 10:
+        raise HTTPException(400, "Upload between 1 and 10 files")
+    drafts, errors = [], []
+    for file in files:
+        try:
+            content = await file.read(MAX_BYTES + 1)
+            document = read_job_document(file.filename or "", content)
+            for raw in await extract_role_drafts(service.ai_agents, document):
+                try:
+                    role = JobRoleCreate(**raw)
+                    if not role.title.strip() or role.min_experience < 0:
+                        raise ValueError("Invalid role title or experience")
+                    drafts.append(role.model_dump() if hasattr(role, "model_dump") else role.dict())
+                except (TypeError, ValueError):
+                    errors.append({"file": file.filename, "error": "Invalid extracted role; please review document"})
+        except Exception as exc:
+            logger.warning("Job import failed: %s", type(exc).__name__)
+            errors.append({"file": file.filename, "error": str(exc) if isinstance(exc, ValueError) else "Extraction failed"})
+        finally:
+            await file.close()
+    return {"success": True, "data": drafts, "errors": errors}
+
+
 @router.get("/job-roles")
 def list_job_roles(
     current_user: dict = Depends(require_permission("source.jobs.view")),
@@ -102,6 +133,8 @@ async def create_job_role(
         "required_skills": body.required_skills or [],
         "min_experience": body.min_experience,
         "folder_id": body.folder_id,
+        "education_requirements": body.education_requirements or [],
+        "careers_published": bool(body.careers_published),
     })
     return {"success": True, "message": "Job role created", "data": {"id": role_id}}
 
@@ -127,6 +160,10 @@ async def update_job_role(
     if body.folder_id is not None:
         updates["folder_id"] = body.folder_id
 
+    if body.education_requirements is not None:
+        updates["education_requirements"] = body.education_requirements
+    if body.careers_published is not None:
+        updates["careers_published"] = body.careers_published
     updated = await service.update_job_role(role_id, updates)
     if not updated:
         raise HTTPException(status_code=404, detail="Job role not found")

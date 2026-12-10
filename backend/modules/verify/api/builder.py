@@ -563,7 +563,7 @@ async def import_questions(
         raise HTTPException(status_code=422, detail="No readable text found in the uploaded file.")
 
     # AI parse
-    ai = AIAgents()
+    ai = AIAgents(tenant_id=current_user["tenant_id"])
     system_prompt = """You are a question-extraction AI. Parse the text and return a list of structured questions.
 Respond ONLY with valid JSON: {"questions": [{"question_text": "", "question_type": "mcq|written|coding", "options": [], "correct_answer": "", "marks": 1}]}"""
     prompt = f"Extract all questions from the following text:\n\n{text[:12000]}"
@@ -666,7 +666,7 @@ async def import_from_url(
         except Exception:
             page_text = re.sub(r"<[^>]+>", "", html)
 
-        ai = AIAgents()
+        ai = AIAgents(tenant_id=current_user["tenant_id"])
         system_prompt = """You are a question-extraction AI. Parse text scraped from a web page and extract assessment questions.
 Respond ONLY with valid JSON: {"questions": [{"question_text": "", "question_type": "mcq|written|coding", "options": [], "correct_answer": "", "marks": 1}]}"""
         prompt = f"Extract questions from this webpage content:\n\n{page_text[:10000]}"
@@ -716,7 +716,7 @@ async def ai_generate_code(
     current_user: dict = Depends(require_permission(P.VERIFY_QUESTIONS_MANAGE)),
 ):
     """Use AI to generate starter code, test cases, and language for a coding question."""
-    ai = AIAgents()
+    ai = AIAgents(tenant_id=current_user["tenant_id"])
     system_prompt = """You are an expert technical interviewer. Generate coding question metadata.
 Respond ONLY with valid JSON matching this exact structure:
 {
@@ -752,7 +752,7 @@ async def randomize_assessment(
     if not body.questions:
         return {"success": True, "data": [], "message": "No questions to randomize"}
 
-    ai = AIAgents()
+    ai = AIAgents(tenant_id=current_user["tenant_id"])
     system_prompt = """You are an assessment anti-cheating AI. Rewrite each question with different wording (same concept and difficulty).
 For MCQ questions, also shuffle the options (keep correct_answer pointing to the correct content, not index).
 Respond ONLY with valid JSON: {"questions": [ ...same structure but reworded... ]}"""

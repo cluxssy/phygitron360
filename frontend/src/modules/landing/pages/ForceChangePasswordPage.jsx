@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../../core/auth/AuthContext';
 import { Lock, Command, ArrowRight, Zap, AlertCircle } from 'lucide-react';
@@ -18,16 +18,14 @@ export default function ForceChangePasswordPage() {
   const [showCurrentPassword, setShowCurrentPassword] = useState(false);
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
-  const completedRedirectRef = useRef(false);
 
   useEffect(() => {
-    if (completedRedirectRef.current) return;
     if (!user || !user.password_must_change) {
       navigate('/');
     }
   }, [user, navigate]);
 
-  if (!user || (!user.password_must_change && !completedRedirectRef.current)) {
+  if (!user || !user.password_must_change) {
     return null;
   }
 
@@ -64,11 +62,10 @@ export default function ForceChangePasswordPage() {
       const data = await res.json();
 
       if (res.ok) {
-        completedRedirectRef.current = true;
         login({ ...user, password_must_change: false });
         
         const uRoles = (user.roles || [user.role]).map(r => r ? r.toLowerCase() : '');
-        if (uRoles.includes('super_admin') || uRoles.includes('superadmin')) navigate('/superadmin');
+        if (uRoles.includes('super_admin')) navigate('/superadmin');
         else if (uRoles.includes('org_admin')) navigate('/admin');
         else if (uRoles.includes('manager')) navigate('/deploy?tab=personnel');
         else if (uRoles.includes('candidate')) navigate('/source?tab=my-application');

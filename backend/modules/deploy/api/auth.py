@@ -67,7 +67,7 @@ def login(credentials: LoginRequest, response: Response, service: AuthService = 
                     if row:
                         tenant_context = row[0]
                     else:
-                        raise HTTPException(status_code=404, detail="Workspace not found")
+                        tenant_context = 'public'
             finally:
                 conn.close()
 

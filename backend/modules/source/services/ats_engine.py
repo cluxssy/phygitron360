@@ -4,12 +4,13 @@ Phygitron 360 — ATS Scoring Engine
 Pure Python deterministic skill-matching engine for candidate-to-role fit scoring.
 No external dependencies, no DB access — all logic is stateless and testable.
 
-Scoring Model (Two-Bucket):
-- Required skills  (levels: critical / expert / advanced)  → out of 75 points
-- Preferred skills (levels: intermediate / beginner)        → out of 25 points
-- Formula: required_ratio × 75 + preferred_ratio × 25 = final score (0–100)
-- Ratio = effective_matches / total_skills_in_bucket
-          (exact/near match = 1.0 credit, partial match = similarity score credit)
+Scoring Model (5-Component Weighted Fit):
+- Critical skills  (level: critical; explicit must-have / dealbreaker)  → 35%
+- Required skills  (levels: required / expert / advanced)                → 25%
+- Preferred skills (levels: preferred / intermediate / beginner)         → 10%
+- Education requirements                                                 → 15%
+- Experience requirements                                                → 15%
+- Unspecified categories redistribute weights proportionally across active categories.
 
 Skill Matching — 4 Layers:
   1. Exact string match after canonicalization         → 1.0
@@ -29,19 +30,21 @@ LEVEL_WEIGHTS = {
     "critical":     5,
     "expert":       4,
     "advanced":     3,
+    "required":     4,
     "intermediate": 2,
     "beginner":     1,
+    "preferred":    2,
 }
 
 _COMPAT_MAP = {
     "critical":  "critical",
-    "required":  "expert",
-    "optional":  "intermediate",
-    "preferred": "intermediate",
+    "required":  "required",
+    "optional":  "preferred",
+    "preferred": "preferred",
 }
 
 CRITICAL_LEVELS = {"critical"}
-REQUIRED_LEVELS = {"critical", "expert", "advanced", "required"}
+REQUIRED_LEVELS = {"expert", "advanced", "required"}
 
 NOISE_TOKENS = {"and", "or", "the", "of", "for", "with", "in", "at", "a", "an", "to", "on", "is", "are"}
 MIN_TOKEN_LEN  = 2
@@ -378,6 +381,243 @@ def _skill_similarity(required: str, candidate: str) -> float:
 # Skill normalisation for job-role required_skills field
 # ---------------------------------------------------------------------------
 
+def _skill_priority(level: str) -> int:
+    lvl = str(level or "").lower().strip()
+    if lvl in CRITICAL_LEVELS:
+        return 3
+    if lvl in REQUIRED_LEVELS:
+        return 2
+    return 1
+
+
+_FILLER_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:strong|solid|deep|proven|extensive|hands[\s\-]on|working|good|excellent|advanced|basic|thorough|demonstrated|in[\s\-]depth|practical|relevant|prior)\s+"
+    r")*(?:"
+    r"proficiency\s+(?:in|with)|proficient\s+(?:in|with)|"
+    r"knowledge\s+(?:of|in)|understanding\s+of|"
+    r"experience\s+(?:in|with|of)|expertise\s+(?:in|with)|"
+    r"familiarity\s+with|background\s+in|"
+    r"ability\s+to(?:\s+(?:use|work\s+with|manage|develop|design|implement))?|"
+    r"skilled\s+in|competent\s+in|skills\s+in|"
+    r"capabilit(?:y|ies)\s+in|strong|solid|deep|proven|extensive|hands[\s\-]on|working"
+    r")\s+",
+    re.IGNORECASE,
+)
+_TRAILING_CLAUSE_RE = re.compile(
+    r"(?:,?\s*\b(?:including|such\s+as|specifically|especially|for\s+example|e\.g\.|i\.e\.|etc\.?|and\s+more|is\s+a\s+must|are\s+a\s+must|mandatory|preferred|required)\b.*)$",
+    re.IGNORECASE,
+)
+_TRAILING_NOISE_NOUN_RE = re.compile(
+    r"\s+\b(?:capabilities|capability|applications|skills|proficiency|knowledge|expertise|background|fundamentals)\b$",
+    re.IGNORECASE,
+)
+
+
+def _format_clean_skill(phrase: str) -> str:
+    tokens = [t for t in str(phrase or "").split() if t]
+    if not tokens:
+        return ""
+    # Preserve mixed/upper acronyms like PLC, HMI, SCADA, SQL, TCP/IP, Allen-Bradley, CI/CD
+    if any(ch.isupper() for ch in " ".join(tokens)) and len(tokens) <= 5:
+        return " ".join(tokens)
+    minor = {"and", "of", "in", "for", "to", "with", "on"}
+    formatted = []
+    for idx, tok in enumerate(tokens):
+        if any(ch.isupper() for ch in tok) or "/" in tok or "-" in tok:
+            formatted.append(tok)
+        elif idx > 0 and tok.lower() in minor:
+            formatted.append(tok.lower())
+        else:
+            formatted.append(tok.capitalize())
+    return " ".join(formatted)
+
+
+def _split_compound_skill_phrase(text: str) -> List[str]:
+    """
+    Clean an AI-extracted JD skill phrase by stripping requirement-sentence
+    filler ('Proficiency in ...', 'Strong ... capabilities', ', including')
+    and splitting obvious compound tool/domain pairs without mangling short names.
+    """
+    cleaned = " ".join(str(text or "").split()).strip(" \t\r\n.,;:-•")
+    if not cleaned:
+        return []
+
+    cleaned = _TRAILING_CLAUSE_RE.sub("", cleaned).strip(" \t\r\n.,;:-")
+    for _ in range(3):
+        updated = _FILLER_PREFIX_RE.sub("", cleaned).strip(" \t\r\n.,;:-")
+        if updated == cleaned:
+            break
+        cleaned = updated
+
+    if len(cleaned.split()) >= 2:
+        cleaned = _TRAILING_NOISE_NOUN_RE.sub("", cleaned).strip(" \t\r\n.,;:-")
+
+    if not cleaned:
+        return []
+
+    # Split comma/semicolon-separated items if multiple meaningful phrases exist
+    parts = [p.strip(" \t\r\n.,;:-") for p in re.split(r"\s*[;,]\s*", cleaned) if p.strip()]
+    results: List[str] = []
+    for part in parts:
+        # Handle "X and Y" when it is a prose phrase (> 2 words):
+        # - If left side is a single modifier sharing the right-side head noun
+        #   (e.g. "electrical and control system engineering", "enterprise and control network communications"),
+        #   expand both or split cleanly into "<Left> <Tail>" and "<Right>".
+        # - Otherwise (e.g. "Allen-Bradley PLC and HMI"), split directly into [X, Y].
+        m_and = re.split(r"\s+\band\b\s+", part, flags=re.IGNORECASE)
+        if len(m_and) == 2 and part.lower() not in SKILL_ALIASES:
+            left, right = m_and[0].strip(), m_and[1].strip()
+            l_words, r_words = left.split(), right.split()
+            if left and right:
+                if len(l_words) == 1 and len(r_words) >= 2 and not left.isupper():
+                    # Check if right ends with a clear domain head noun (engineering, communications, systems, testing, etc.)
+                    head = r_words[-1]
+                    if head.lower() in {"engineering", "systems", "system", "communications", "communication", "testing", "design", "networking", "analytics", "management"}:
+                        results.append(_format_clean_skill(f"{left} {head}"))
+                        results.append(_format_clean_skill(right))
+                        continue
+                if len(part.split()) >= 3 or (left.isupper() or right.isupper()):
+                    results.append(_format_clean_skill(left))
+                    results.append(_format_clean_skill(right))
+                    continue
+        formatted = _format_clean_skill(part)
+        if formatted:
+            results.append(formatted)
+
+    return [r for r in results if r]
+
+
+def clean_extracted_skills(skills_raw: Optional[Any]) -> List[Dict[str, str]]:
+    """
+    Sanitise AI-extracted JD skill entries so full requirement sentences,
+    filler prefixes ('Strong', 'Proficiency in', 'Knowledge of'), trailing
+    ', including' fragments, and compound tool pairs become concise,
+    matchable skill tags with preserved critical/required/preferred levels.
+    """
+    if not skills_raw:
+        return []
+    expanded: List[Dict[str, str]] = []
+    for item in (skills_raw if isinstance(skills_raw, list) else [skills_raw]):
+        if isinstance(item, str):
+            raw_name, raw_level = item, "required"
+        elif isinstance(item, dict):
+            raw_name = item.get("skill") or item.get("name") or item.get("title") or item.get("normalized_name") or ""
+            raw_level = item.get("level") or item.get("min_level") or item.get("required_level") or "required"
+        else:
+            continue
+        level = _normalise_level(raw_level, fallback="required")
+        for split_name in _split_compound_skill_phrase(str(raw_name)):
+            expanded.append({"skill": split_name, "level": level})
+    return merge_and_dedupe_role_skills(expanded)
+
+
+_CRITICAL_CLAUSE_RE = re.compile(
+    r"\b(?:must[\s\-]?have|is\s+a\s+must|are\s+a\s+must|mandatory|critical|non[\s\-]?negotiable|deal[\s\-]?breaker|essential|strictly\s+required|core\s+requirement)\b",
+    re.IGNORECASE,
+)
+_NON_CRITICAL_CLAUSE_RE = re.compile(
+    r"\b(?:nice\s+to\s+have|good\s+to\s+have|preferred|optional|bonus|plus|desirable)\b",
+    re.IGNORECASE,
+)
+
+
+def promote_critical_skills_from_jd(
+    skills: Optional[List[Dict[str, str]]],
+    description: str = "",
+) -> List[Dict[str, str]]:
+    """
+    Deterministically promote skills to 'critical' when the job description
+    explicitly marks them in a must-have/mandatory/critical sentence/clause
+    (e.g. 'Python is a must', 'Must have React and SQL').
+    """
+    cleaned = merge_and_dedupe_role_skills(skills)
+    if not cleaned or not description or not description.strip():
+        return cleaned
+
+    # Split JD into sentences / bullet lines
+    clauses = [c.strip() for c in re.split(r"[\n\r.;•]+", description) if c.strip()]
+    critical_clauses = [
+        c for c in clauses
+        if _CRITICAL_CLAUSE_RE.search(c) and not _NON_CRITICAL_CLAUSE_RE.search(c)
+    ]
+    if not critical_clauses:
+        return cleaned
+
+    for item in cleaned:
+        skill_name = item.get("skill") or ""
+        if not skill_name or item.get("level") in CRITICAL_LEVELS:
+            continue
+        canon = _canonicalize_skill(skill_name)
+        terms = {skill_name.lower(), canon}
+        for clause in critical_clauses:
+            clause_low = clause.lower()
+            matched = False
+            for term in terms:
+                if not term:
+                    continue
+                try:
+                    if re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", clause_low):
+                        matched = True
+                        break
+                except re.error:
+                    if term in clause_low:
+                        matched = True
+                        break
+            if matched:
+                item["level"] = "critical"
+                break
+
+    return cleaned
+
+
+def merge_and_dedupe_role_skills(skills_raw: Optional[Any]) -> List[Dict[str, str]]:
+    """
+    Normalise role skill items preserving 'critical', 'required' (including
+    expert/advanced), and 'preferred' (including intermediate/beginner), and
+    deduplicate by canonical skill name (Critical > Required > Preferred).
+    """
+    import json
+
+    if isinstance(skills_raw, str):
+        try:
+            skills_raw = json.loads(skills_raw)
+        except Exception:
+            if "," in skills_raw:
+                skills_raw = [s.strip() for s in skills_raw.split(",") if s.strip()]
+            else:
+                skills_raw = [skills_raw] if skills_raw.strip() else []
+
+    by_key: Dict[str, Dict[str, str]] = {}
+    order: List[str] = []
+
+    for item in (skills_raw or []):
+        if isinstance(item, str):
+            name, raw_level = item.strip(), "preferred"
+        elif isinstance(item, dict):
+            name = (item.get("skill") or item.get("name") or item.get("title") or item.get("normalized_name") or "").strip()
+            raw_level = (item.get("level") or item.get("min_level") or item.get("required_level") or "required")
+        else:
+            continue
+
+        name = _clean_skill_name(name)
+        if not name:
+            continue
+
+        norm_level = _normalise_level(raw_level, fallback="preferred")
+        prio = _skill_priority(norm_level)
+        key = _canonicalize_skill(name) or name.lower()
+
+        if key not in by_key:
+            by_key[key] = {"skill": name, "level": norm_level}
+            order.append(key)
+        else:
+            if prio > _skill_priority(by_key[key]["level"]):
+                by_key[key]["level"] = norm_level
+
+    return [by_key[k] for k in order]
+
+
 def normalise_required_skills(
     required_skills_raw: Optional[list],
     title: str = "",
@@ -386,32 +626,10 @@ def normalise_required_skills(
     """
     Parse and normalise the required_skills field from a job role record.
     Accepts JSON string, comma-separated string, list of strings, or list of dicts.
+    Merges legacy 'critical' skills into 'required' and deduplicates skills.
     Falls back to role preset inference from the job title if no skills defined.
     """
-    import json
-
-    if isinstance(required_skills_raw, str):
-        try:
-            required_skills_raw = json.loads(required_skills_raw)
-        except Exception:
-            if "," in required_skills_raw:
-                required_skills_raw = [s.strip() for s in required_skills_raw.split(",") if s.strip()]
-            else:
-                required_skills_raw = [required_skills_raw]
-
-    normalised = []
-    for item in (required_skills_raw or []):
-        if isinstance(item, str):
-            name, level = item.strip(), "intermediate"
-        elif isinstance(item, dict):
-            name  = (item.get("skill") or item.get("name") or item.get("title") or item.get("normalized_name") or "").strip()
-            level = (item.get("level") or item.get("min_level") or item.get("required_level") or "intermediate")
-        else:
-            continue
-        name = _clean_skill_name(name)
-        if name:
-            normalised.append({"skill": name, "level": _normalise_level(level)})
-
+    normalised = merge_and_dedupe_role_skills(required_skills_raw)
     if normalised:
         return normalised
 
@@ -490,59 +708,33 @@ def calculate_role_fit(
     **kwargs,
 ) -> Dict[str, Any]:
     """
-    Score a candidate against a job role using the two-bucket model.
+    Score a candidate against a job role using the 5-component weighted model:
+      • Critical Skills  (critical)                          → 35%
+      • Required Skills  (required/expert/advanced)          → 25%
+      • Preferred Skills (preferred/intermediate/beginner)   → 10%
+      • Education                                            → 15%
+      • Experience                                           → 15%
 
-    Buckets:
-      • Required  — skills with level in {critical, expert, advanced} → weight 75
-      • Preferred — skills with level in {intermediate, beginner}     → weight 25
-
-    Per-bucket ratio = effective_matches / total_skills
-      Exact / near match  → 1.0 credit
-      Partial match (sim ∈ (0.4, 0.8)) → sim credit (e.g. 0.6 for partial)
-
-    Final score = required_ratio × 75 + preferred_ratio × 25  (capped at 100)
-
-    Returns:
-      score           – total 0–100
-      required_score  – 0–75 contribution from required skills
-      preferred_score – 0–25 contribution from preferred skills
-      matched_skills  – list of fully matched skill names
-      missing_skills  – list of unmatched skill names
-      partial_skills  – list of {skill, candidate_skill, similarity} dicts
+    Unspecified categories redistribute their weights proportionally across
+    specified categories.
     """
-    if not req_skills:
-        return {
-            "score": 0.0,
-            "critical_score": 0.0,
-            "required_score": 0.0,
-            "preferred_score": 0.0,
-            "critical_matched": 0,
-            "critical_total": 0,
-            "required_matched": 0,
-            "required_total": 0,
-            "preferred_matched": 0,
-            "preferred_total": 0,
-            "matched_skills": [],
-            "missing_skills": [],
-            "partial_skills": [],
-        }
+    deduped_reqs = merge_and_dedupe_role_skills(req_skills)
 
-    # Split job-role skills into three buckets: Critical, Required, Preferred
     def _is_crit(lvl):
         raw = str(lvl or "").lower().strip()
-        norm = _normalise_level(lvl)
+        norm = _normalise_level(lvl, fallback="preferred")
         return raw in CRITICAL_LEVELS or norm in CRITICAL_LEVELS
 
     def _is_req(lvl):
         if _is_crit(lvl):
             return False
         raw = str(lvl or "").lower().strip()
-        norm = _normalise_level(lvl)
-        return raw in REQUIRED_LEVELS or norm in {"expert", "advanced"}
+        norm = _normalise_level(lvl, fallback="preferred")
+        return raw in REQUIRED_LEVELS or norm in REQUIRED_LEVELS
 
-    critical_reqs  = [r for r in req_skills if isinstance(r, dict) and _is_crit(r.get("level"))]
-    required_reqs  = [r for r in req_skills if isinstance(r, dict) and _is_req(r.get("level"))]
-    preferred_reqs = [r for r in req_skills if not (isinstance(r, dict) and (_is_crit(r.get("level")) or _is_req(r.get("level"))))]
+    critical_reqs  = [r for r in deduped_reqs if _is_crit(r.get("level"))]
+    required_reqs  = [r for r in deduped_reqs if _is_req(r.get("level"))]
+    preferred_reqs = [r for r in deduped_reqs if not _is_crit(r.get("level")) and not _is_req(r.get("level"))]
 
     # Build candidate skill lookup: name → normalized name (for experience-text boost)
     cand_names: List[str] = []
@@ -610,25 +802,61 @@ def calculate_role_fit(
     required_score  = round((len(req_matched) / total_required) * 100.0, 1) if total_required > 0 else None
     preferred_score = round((len(pref_matched) / total_preferred) * 100.0, 1) if total_preferred > 0 else None
 
-    # Weighted composite total score (0–100)
-    if critical_score is not None and required_score is not None and preferred_score is not None:
-        total_score = round(min(critical_score * 0.50 + required_score * 0.35 + preferred_score * 0.15, 100.0), 1)
-    elif critical_score is not None and required_score is not None:
-        total_score = round(min(critical_score * 0.60 + required_score * 0.40, 100.0), 1)
-    elif critical_score is not None and preferred_score is not None:
-        total_score = round(min(critical_score * 0.75 + preferred_score * 0.25, 100.0), 1)
-    elif required_score is not None and preferred_score is not None:
-        total_score = round(min(required_score * 0.75 + preferred_score * 0.25, 100.0), 1)
-    elif critical_score is not None:
-        total_score = critical_score
-    elif required_score is not None:
-        total_score = required_score
-    elif preferred_score is not None:
-        total_score = preferred_score
-    else:
-        total_score = 0.0
+    from backend.modules.source.services.education_filters import degree_keys
+    requirements = kwargs.get("education_requirements") or []
+    degrees = kwargs.get("candidate_education") or []
+    wanted = {k for d in requirements for k in degree_keys(d)}
+    found = {k for d in degrees for k in degree_keys(d.get("degree") if isinstance(d, dict) else d)}
+    education_score = (100.0 if wanted & found else 0.0) if wanted else None
+    experience_score = round(100 * min(1, max(0, float(exp_years or 0)) / float(min_exp)), 1) if min_exp and min_exp > 0 else None
+
+    # Weighted composite score using tenant scoring_config (defaults: 35 / 25 / 10 / 15 / 15)
+    # Disabled criteria or unspecified role categories are excluded and remaining weights redistribute proportionally.
+    default_weights = {
+        "critical":   35.0,
+        "required":   25.0,
+        "preferred":  10.0,
+        "education":  15.0,
+        "experience": 15.0,
+    }
+    raw_cfg = kwargs.get("scoring_config")
+    cfg_norm = {}
+    sig_parts = []
+    for k, def_w in default_weights.items():
+        item = (raw_cfg or {}).get(k) if isinstance(raw_cfg, dict) else None
+        if isinstance(item, dict):
+            enabled = bool(item.get("enabled", True))
+            try:
+                weight = max(0.0, min(100.0, float(item.get("weight", def_w))))
+            except (TypeError, ValueError):
+                weight = def_w
+        else:
+            enabled = True
+            weight = def_w
+        cfg_norm[k] = (enabled, round(weight, 1))
+        eff_w = round(weight, 1) if enabled else 0.0
+        sig_parts.append(f"{k}:{'1' if enabled else '0'}:{eff_w:g}")
+    config_sig = "|".join(sig_parts)
+
+    scores_map = {
+        "critical":   critical_score,
+        "required":   required_score,
+        "preferred":  preferred_score,
+        "education":  education_score,
+        "experience": experience_score,
+    }
+    parts = []
+    for k, val in scores_map.items():
+        enabled, weight = cfg_norm[k]
+        if enabled and weight > 0 and val is not None:
+            parts.append((val, weight))
+    total_score = round(min(sum(v * w for v, w in parts) / sum(w for _, w in parts), 100.0), 1) if parts else 0.0
 
     return {
+        "score_version": 4,
+        "config_sig":        config_sig,
+        "education_score":   education_score,
+        "experience_score":  experience_score,
         "score":             total_score,
         "critical_score":    critical_score,
         "required_score":    required_score,

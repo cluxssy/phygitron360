@@ -17,7 +17,7 @@ class RecruitmentService:
         self.candidate_repo = CandidateRepository(tenant_id=tenant_id)
         self.role_repo = JobRoleRepository(tenant_id=tenant_id)
         self.ai_repo = AIScoreRepository(tenant_id=tenant_id)
-        self.ai_agents = AIAgents()
+        self.ai_agents = AIAgents(tenant_id=self.tenant_id)
 
     async def score_candidate_fit(self, candidate_id: int, role_id: int):
         """AI Scoring of a candidate against a specific job role requirements."""

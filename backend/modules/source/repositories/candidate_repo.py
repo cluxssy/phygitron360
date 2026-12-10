@@ -26,8 +26,8 @@ class CandidateRepository:
             cur.execute('''
                 INSERT INTO candidates
                 (full_name, first_name, middle_name, last_name, email, phone, location, total_experience_years,
-                 current_designation, resume_path, resume_url, status, source, user_id, ai_summary, linkedin_url, portfolio_url, certifications, primary_skills, secondary_skills, folder_id, created_at, tags, manual_tags)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, CURRENT_TIMESTAMP), %s, %s)
+                 current_designation, resume_path, resume_url, status, source, user_id, ai_summary, linkedin_url, portfolio_url, certifications, primary_skills, secondary_skills, folder_id, created_at, tags, manual_tags, intake_source)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, CURRENT_TIMESTAMP), %s, %s, %s)
                 RETURNING id
             ''', (
                 data.get("full_name"),
@@ -53,7 +53,8 @@ class CandidateRepository:
                 data.get("folder_id"),
                 data.get("created_at"),
                 data.get("tags") or [],
-                data.get("manual_tags") or []
+                data.get("manual_tags") or [],
+                data.get("intake_source", "Manual")
             ))
             candidate_id = cur.fetchone()[0]
 
@@ -219,6 +220,13 @@ class CandidateRepository:
                 return cur.fetchone()[0]
         finally:
             conn.close()
+
+    def get_resume_record(self, candidate_id):
+        with get_db_connection() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                self._set_search_path(cur)
+                cur.execute("SELECT id, full_name, resume_path FROM candidates WHERE id = %s", (candidate_id,))
+                return cur.fetchone()
 
     def get_candidate_by_id(self, candidate_id: int, role_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
         conn = get_db_connection()
@@ -396,11 +404,56 @@ class CandidateRepository:
         finally:
             conn.close()
 
-    def search_candidates(self, pool: Optional[str] = None, location: Optional[str] = None, min_exp: Optional[float] = None, exp_range: Optional[str] = None, search: Optional[str] = None, sort_by: str = "newest", limit: int = 20, offset: int = 0, role_id: Optional[int] = None, upload_time: Optional[Union[str, List[str]]] = None, folder_id: Optional[Union[int, str, List[Union[int, str]]]] = None, tag: Optional[str] = None, tags: Optional[List[str]] = None, manual_tag: Optional[str] = None, manual_tags: Optional[List[str]] = None, parsed_query: Optional[Dict[str, Any]] = None) -> Tuple[List[Dict[str, Any]], int]:
+    def search_candidates(self, pool: Optional[str] = None, location: Optional[str] = None, min_exp: Optional[float] = None, exp_range: Optional[str] = None, search: Optional[str] = None, sort_by: str = "newest", limit: int = 20, offset: int = 0, role_id: Optional[int] = None, upload_time: Optional[Union[str, List[str]]] = None, folder_id: Optional[Union[int, str, List[Union[int, str]]]] = None, tag: Optional[str] = None, tags: Optional[List[str]] = None, manual_tag: Optional[str] = None, manual_tags: Optional[List[str]] = None, parsed_query: Optional[Dict[str, Any]] = None, education=None, exp_ranges=None, uploaded_from=None, uploaded_until=None, intake_sources=None, upload_years=None, upload_months=None, upload_days=None) -> Tuple[List[Dict[str, Any]], int]:
+        # Fallback to rule-based parser if parsed_query not supplied
+        if not parsed_query and search and search.strip():
+            from backend.modules.source.services.candidate_search_parser import parse_search_query_rule_based
+            parsed_query = parse_search_query_rule_based(search.strip())
+
+        # ── True Semantic Search (Vector Embedding) ──
+        query_vec_str = None
+        if search and search.strip():
+            try:
+                from backend.modules.source.services.candidate_embedding_service import embed_text
+                import re as _re
+                pos_parts = []
+                if parsed_query:
+                    if parsed_query.get("roles"):
+                        pos_parts.extend(parsed_query["roles"])
+                    if parsed_query.get("degrees"):
+                        pos_parts.extend(parsed_query["degrees"][:2])
+                    if parsed_query.get("general_terms"):
+                        pos_parts.extend(parsed_query["general_terms"])
+                    if parsed_query.get("include_companies"):
+                        pos_parts.extend(parsed_query["include_companies"])
+                if not pos_parts:
+                    raw_s = search.strip()
+                    clean_s = _re.sub(r'\b(?:not in|not at|without|never worked at|-)\s*[a-zA-Z0-9,\s]+', ' ', raw_s, flags=_re.I).strip()
+                    pos_parts = [clean_s if clean_s else raw_s]
+                
+                pos_text = " ".join(pos_parts).strip()
+                # Avoid calling embedding API for 1-2 character keystrokes or pure single degree queries already 100% covered by SQL
+                pure_degrees = parsed_query.get("degrees") if parsed_query else []
+                is_solely_single_degree = (
+                    len(pos_parts) == 1 
+                    and pure_degrees 
+                    and pos_parts[0].lower() in [d.lower() for d in pure_degrees]
+                    and not parsed_query.get("roles")
+                    and not parsed_query.get("general_terms")
+                )
+                if pos_text and len(pos_text) >= 3 and not is_solely_single_degree:
+                    q_vec = embed_text(pos_text)
+                    if q_vec and len(q_vec) == 768:
+                        query_vec_str = f"[{','.join(map(str, q_vec))}]"
+            except Exception as e:
+                logger.warning(f"Semantic query vector generation failed: {e}")
+
+
         conn = get_db_connection()
         try:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 self._set_search_path(cur)
+                cur.execute("SET LOCAL statement_timeout = '10s'")
                 
                 conditions = []
                 params = []
@@ -423,7 +476,28 @@ class CandidateRepository:
                     conditions.append("c.total_experience_years >= %s")
                     params.append(min_exp)
 
-                if exp_range:
+                if education:
+                    from backend.modules.source.services.education_filters import degree_keys
+                    keys = sorted({key for item in education for key in degree_keys(item)})
+                    if keys:
+                        conditions.append("""EXISTS (SELECT 1 FROM candidate_education ce
+                            WHERE ce.candidate_id = c.id AND regexp_replace(lower(coalesce(ce.degree,'')), '[^a-z0-9]', '', 'g') = ANY(%s))""")
+                        params.append(keys)
+                ranges = {"fresher": "c.total_experience_years < 1", "1-2": "c.total_experience_years >= 1 AND c.total_experience_years <= 2", "2-5": "c.total_experience_years > 2 AND c.total_experience_years <= 5", "5+": "c.total_experience_years > 5"}
+                if exp_ranges:
+                    selected = [ranges[r] for r in exp_ranges if r in ranges]
+                    if selected:
+                        conditions.append("(" + " OR ".join("(" + r + ")" for r in selected) + ")")
+                if intake_sources:
+                    conditions.append("c.intake_source = ANY(%s)")
+                    params.append(intake_sources)
+                if uploaded_from:
+                    conditions.append("c.received_at >= %s")
+                    params.append(uploaded_from)
+                if uploaded_until:
+                    conditions.append("c.received_at < %s")
+                    params.append(uploaded_until)
+                if exp_range and not exp_ranges:
                     if exp_range == "fresher":
                         conditions.append("c.total_experience_years < 1")
                     elif exp_range == "1-2":
@@ -440,6 +514,22 @@ class CandidateRepository:
                     if valid_times:
                         conditions.append("TO_CHAR(c.created_at, 'YYYY-MM') = ANY(%s)")
                         params.append(valid_times)
+
+                if upload_years:
+                    yrs = [int(y) for y in upload_years if str(y).isdigit()]
+                    if yrs:
+                        conditions.append("EXTRACT(YEAR FROM COALESCE(c.received_at, c.created_at))::int = ANY(%s)")
+                        params.append(yrs)
+                if upload_months:
+                    mos = [int(m) for m in upload_months if str(m).isdigit()]
+                    if mos:
+                        conditions.append("EXTRACT(MONTH FROM COALESCE(c.received_at, c.created_at))::int = ANY(%s)")
+                        params.append(mos)
+                if upload_days:
+                    dys = [int(d) for d in upload_days if str(d).isdigit()]
+                    if dys:
+                        conditions.append("EXTRACT(DAY FROM COALESCE(c.received_at, c.created_at))::int = ANY(%s)")
+                        params.append(dys)
 
                 all_tag_filters = []
                 if tag:
@@ -504,49 +594,6 @@ class CandidateRepository:
                         params.append(valid_ids)
                     if sub_conds:
                         conditions.append("(" + " OR ".join(sub_conds) + ")")
-
-                # Fallback to rule-based parser if parsed_query not supplied
-                if not parsed_query and search and search.strip():
-                    from backend.modules.source.services.candidate_search_parser import parse_search_query_rule_based
-                    parsed_query = parse_search_query_rule_based(search.strip())
-
-                # ── True Semantic Search (Vector Embedding) ──
-                query_vec_str = None
-                if search and search.strip():
-                    try:
-                        from backend.modules.source.services.candidate_embedding_service import embed_text
-                        import re as _re
-                        pos_parts = []
-                        if parsed_query:
-                            if parsed_query.get("roles"):
-                                pos_parts.extend(parsed_query["roles"])
-                            if parsed_query.get("degrees"):
-                                pos_parts.extend(parsed_query["degrees"][:2])
-                            if parsed_query.get("general_terms"):
-                                pos_parts.extend(parsed_query["general_terms"])
-                            if parsed_query.get("include_companies"):
-                                pos_parts.extend(parsed_query["include_companies"])
-                        if not pos_parts:
-                            raw_s = search.strip()
-                            clean_s = _re.sub(r'\b(?:not in|not at|without|never worked at|-)\s*[a-zA-Z0-9,\s]+', ' ', raw_s, flags=_re.I).strip()
-                            pos_parts = [clean_s if clean_s else raw_s]
-                        
-                        pos_text = " ".join(pos_parts).strip()
-                        # Avoid calling embedding API for 1-2 character keystrokes or pure single degree queries already 100% covered by SQL
-                        pure_degrees = parsed_query.get("degrees") if parsed_query else []
-                        is_solely_single_degree = (
-                            len(pos_parts) == 1 
-                            and pure_degrees 
-                            and pos_parts[0].lower() in [d.lower() for d in pure_degrees]
-                            and not parsed_query.get("roles")
-                            and not parsed_query.get("general_terms")
-                        )
-                        if pos_text and len(pos_text) >= 3 and not is_solely_single_degree:
-                            q_vec = embed_text(pos_text)
-                            if q_vec and len(q_vec) == 768:
-                                query_vec_str = f"[{','.join(map(str, q_vec))}]"
-                    except Exception as e:
-                        logger.warning(f"Semantic query vector generation failed: {e}")
 
                 if parsed_query:
                     # 1. Excluded Companies (e.g. "not in wipro")
@@ -730,30 +777,30 @@ class CandidateRepository:
                 if sort_by == "critical_score" and role_id:
                     order_clause = """ORDER BY 
                         COALESCE(NULLIF(SUBSTRING(a.reasoning FROM '"critical_score":\\s*([0-9.]+)'), '')::numeric, a.score, 0) DESC NULLS LAST,
-                        c.created_at DESC"""
+                        c.created_at DESC, c.id DESC"""
                 elif sort_by == "required_score" and role_id:
                     order_clause = """ORDER BY 
                         COALESCE(NULLIF(SUBSTRING(a.reasoning FROM '"required_score":\\s*([0-9.]+)'), '')::numeric, a.score, 0) DESC NULLS LAST,
-                        c.created_at DESC"""
+                        c.created_at DESC, c.id DESC"""
                 elif sort_by == "preferred_score" and role_id:
                     order_clause = """ORDER BY 
                         COALESCE(NULLIF(SUBSTRING(a.reasoning FROM '"preferred_score":\\s*([0-9.]+)'), '')::numeric, a.score, 0) DESC NULLS LAST,
-                        c.created_at DESC"""
+                        c.created_at DESC, c.id DESC"""
                 elif sort_by == "fit_score" and role_id:
-                    order_clause = "ORDER BY a.score DESC NULLS LAST, c.created_at DESC"
+                    order_clause = "ORDER BY a.score DESC NULLS LAST, c.created_at DESC, c.id DESC"
                 elif query_vec_str and (sort_by in ("newest", "semantic", "relevance") or not sort_by):
                     order_clause = f"""ORDER BY 
                         CASE WHEN c.embedding IS NOT NULL THEN (1 - (c.embedding <=> '{query_vec_str}'::vector)) ELSE 0.0 END DESC,
-                        c.created_at DESC"""
+                        c.created_at DESC, c.id DESC"""
                 elif parsed_query and parsed_query.get("roles") and (sort_by in ("newest", "semantic", "relevance") or not sort_by):
                     role_pats = [f"%%{r}%%" for r in parsed_query["roles"]]
-                    safe_pats = ", ".join([f"'{p}'" for p in role_pats])
+                    safe_pats = ", ".join([cur.mogrify("%s", (p,)).decode() for p in role_pats])
 
                     adj_cases = ""
                     adj_roles = parsed_query.get("adjacent_roles") or []
                     if adj_roles:
                         adj_pats = [f"%%{r}%%" for r in adj_roles]
-                        safe_adj = ", ".join([f"'{p}'" for p in adj_pats])
+                        safe_adj = ", ".join([cur.mogrify("%s", (p,)).decode() for p in adj_pats])
                         adj_cases = f"""
                             + CASE 
                                 WHEN c.current_designation ILIKE ANY(ARRAY[{safe_adj}]) THEN 80
@@ -772,7 +819,7 @@ class CandidateRepository:
                          {adj_cases}
                          + CASE WHEN EXISTS (SELECT 1 FROM unnest(COALESCE(c.primary_skills, '{{}}'::text[])) _ps WHERE _ps ILIKE ANY(ARRAY['%%sql%%', '%%database%%', '%%mysql%%'])) THEN 30 ELSE 0 END
                         ) DESC,
-                        c.created_at DESC"""
+                        c.created_at DESC, c.id DESC"""
                 elif search and search.strip() and (sort_by in ("newest", "semantic", "relevance") or not sort_by):
                     safe_s = search.replace("'", "''").replace("%", "%%").strip()
                     order_clause = f"""ORDER BY 
@@ -783,11 +830,11 @@ class CandidateRepository:
                             ELSE 0 
                          END
                         ) DESC,
-                        c.created_at DESC"""
+                        c.created_at DESC, c.id DESC"""
                 elif sort_by == "newest":
-                    order_clause = "ORDER BY c.created_at DESC"
+                    order_clause = "ORDER BY c.created_at DESC, c.id DESC"
                 else:
-                    order_clause = "ORDER BY c.total_experience_years DESC"
+                    order_clause = "ORDER BY c.total_experience_years DESC, c.id DESC"
 
                 base_params = list(params)
                 params.append(limit)
@@ -913,7 +960,7 @@ class CandidateRepository:
                        LEFT JOIN ai_scores fit ON fit.entity_id = c.id AND fit.entity_type = 'candidate' AND fit.score_type = 'role_fit' AND fit.job_role_id = ci.job_role_id
                        LEFT JOIN ai_scores conf ON conf.entity_id = c.id AND conf.entity_type = 'candidate' AND conf.score_type = 'confidence_signals'
                        WHERE c.status = 'Invited'
-                       ORDER BY c.created_at DESC"""
+                       ORDER BY c.created_at DESC, c.id DESC"""
                 )
                 rows = []
                 import json

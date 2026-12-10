@@ -695,7 +695,7 @@ class AttendanceRepository:
             self._set_path(cur, tenant_id)
             if manager_code:
                 cur.execute('''
-                    SELECT employee_code, name, email_id, team, designation, reporting_manager, employment_status
+                    SELECT employee_code, name, email_id, reporting_manager, employment_status
                     FROM employees
                     WHERE (reporting_manager = %s OR reporting_manager IN (
                         SELECT name FROM employees WHERE employee_code = %s
@@ -705,7 +705,7 @@ class AttendanceRepository:
                 ''', (manager_code, manager_code, manager_code))
             else:
                 cur.execute('''
-                    SELECT employee_code, name, email_id, team, designation, reporting_manager, employment_status
+                    SELECT employee_code, name, email_id, reporting_manager, employment_status
                     FROM employees
                     WHERE employment_status = 'Active'
                 ''')
@@ -828,145 +828,3 @@ class AttendanceRepository:
             return os.getenv("COMPANY_NAME", "Phygitron 360")
         finally:
             conn.close()
-
-    def get_weekly_pending_operations(
-        self,
-        tenant_id: str = 'public',
-        employee_codes: Optional[List[str]] = None,
-    ) -> Dict[str, Any]:
-        """
-        Fetch pending Profile Edit Requests, Leave Requests, and Attendance Corrections
-        along with their Actionee / Approver.
-        Optionally scoped to `employee_codes` (e.g. for a manager's subtree).
-        """
-        result: Dict[str, Any] = {
-            "edit_requests": {"count": 0, "items": []},
-            "leave_requests": {"count": 0, "items": []},
-            "attendance_corrections": {"count": 0, "items": []},
-        }
-        conn = None
-        try:
-            conn = get_db_connection()
-            cur = conn.cursor(cursor_factory=RealDictCursor)
-            self._set_path(cur, tenant_id)
-
-            filter_clause = ""
-            params: tuple = ()
-            if employee_codes is not None:
-                if not employee_codes:
-                    return result
-                filter_clause = " AND e.employee_code = ANY(%s)"
-                params = (list(employee_codes),)
-
-            # 1. Pending Profile Edit Requests (Actionee: Org Admin / HR)
-            try:
-                cur.execute(
-                    f"""
-                    SELECT per.id, per.employee_code, e.name AS employee_name, e.team,
-                           per.requested_fields, per.created_at
-                    FROM profile_edit_requests per
-                    LEFT JOIN employees e ON per.employee_code = e.employee_code
-                    WHERE per.status = 'Pending'{filter_clause}
-                    ORDER BY per.created_at ASC
-                    """,
-                    params,
-                )
-                edit_rows = cur.fetchall()
-                edit_items = []
-                for r in edit_rows:
-                    fields = r.get("requested_fields") or []
-                    if isinstance(fields, list):
-                        field_labels = ", ".join(
-                            str(f.get("label") or f.get("field") or f) if isinstance(f, dict) else str(f)
-                            for f in fields
-                        )
-                    else:
-                        field_labels = str(fields)
-                    edit_items.append({
-                        "id": r["id"],
-                        "employee_code": r["employee_code"],
-                        "employee_name": r.get("employee_name") or r["employee_code"],
-                        "team": r.get("team") or "—",
-                        "fields": field_labels or "Profile Details",
-                        "actionee": "Org Admin / HR",
-                        "submitted_at": r["created_at"].strftime("%Y-%m-%d") if r.get("created_at") else "—",
-                    })
-                result["edit_requests"] = {"count": len(edit_items), "items": edit_items}
-            except Exception:
-                conn.rollback()
-                self._set_path(cur, tenant_id)
-
-            # 2. Pending Leave Requests (Actionee: Reporting Manager or Org Admin / HR)
-            try:
-                cur.execute(
-                    f"""
-                    SELECT l.id, l.employee_code, e.name AS employee_name, e.team,
-                           l.leave_type, l.start_date, l.end_date, l.duration_days,
-                           COALESCE(m.name, NULLIF(e.reporting_manager, ''), 'Org Admin / HR') AS approver_name
-                    FROM leaves l
-                    LEFT JOIN employees e ON l.employee_code = e.employee_code
-                    LEFT JOIN employees m ON (e.reporting_manager = m.employee_code OR LOWER(e.reporting_manager) = LOWER(m.name))
-                    WHERE l.status = 'Pending'{filter_clause}
-                    ORDER BY l.applied_at ASC
-                    """,
-                    params,
-                )
-                leave_rows = cur.fetchall()
-                leave_items = [
-                    {
-                        "id": r["id"],
-                        "employee_code": r["employee_code"],
-                        "employee_name": r.get("employee_name") or r["employee_code"],
-                        "team": r.get("team") or "—",
-                        "leave_type": r.get("leave_type") or "Leave",
-                        "start_date": r.get("start_date") or "",
-                        "end_date": r.get("end_date") or "",
-                        "duration_days": r.get("duration_days") or 1,
-                        "actionee": r.get("approver_name") or "Org Admin / HR",
-                    }
-                    for r in leave_rows
-                ]
-                result["leave_requests"] = {"count": len(leave_items), "items": leave_items}
-            except Exception:
-                conn.rollback()
-                self._set_path(cur, tenant_id)
-
-            # 3. Pending Attendance Corrections (Actionee: Reporting Manager or Org Admin / HR)
-            try:
-                cur.execute(
-                    f"""
-                    SELECT ac.id, ac.employee_code, e.name AS employee_name, e.team,
-                           ac.date, ac.clock_in, ac.clock_out, ac.reason,
-                           COALESCE(m.name, NULLIF(e.reporting_manager, ''), 'Org Admin / HR') AS approver_name
-                    FROM attendance_corrections ac
-                    LEFT JOIN employees e ON ac.employee_code = e.employee_code
-                    LEFT JOIN employees m ON (e.reporting_manager = m.employee_code OR LOWER(e.reporting_manager) = LOWER(m.name))
-                    WHERE ac.status = 'Pending'{filter_clause}
-                    ORDER BY ac.applied_at ASC
-                    """,
-                    params,
-                )
-                corr_rows = cur.fetchall()
-                corr_items = [
-                    {
-                        "id": r["id"],
-                        "employee_code": r["employee_code"],
-                        "employee_name": r.get("employee_name") or r["employee_code"],
-                        "team": r.get("team") or "—",
-                        "date": r.get("date") or "",
-                        "clock_in": r.get("clock_in") or "—",
-                        "clock_out": r.get("clock_out") or "—",
-                        "reason": r.get("reason") or "",
-                        "actionee": r.get("approver_name") or "Org Admin / HR",
-                    }
-                    for r in corr_rows
-                ]
-                result["attendance_corrections"] = {"count": len(corr_items), "items": corr_items}
-            except Exception:
-                conn.rollback()
-        except Exception as e:
-            print(f"Error fetching weekly pending operations for {tenant_id}: {e}")
-        finally:
-            if conn:
-                conn.close()
-        return result

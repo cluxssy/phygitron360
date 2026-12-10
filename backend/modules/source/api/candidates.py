@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 import re
 
-from backend.core.database import DATA_DIR
+from backend.core.database import DATA_DIR, DatabaseBusyError
 from backend.core.dependencies import get_current_user, require_permission
 from backend.modules.source.services.candidate_service import CandidateService
 from backend.modules.source.services.candidate_report_service import generate_candidate_report_pdf
@@ -195,7 +195,10 @@ async def upload_and_parse_resume(
     parsed_manual_tags = _parse_tag_str(manual_tags)
 
     try:
-        content = await file.read()
+        max_bytes = int(os.getenv("SINGLE_RESUME_MAX_BYTES", str(20 * 1024 * 1024)))
+        content = await file.read(max_bytes + 1)
+        if len(content) > max_bytes:
+            raise HTTPException(413, "Resume exceeds the configured size limit")
         result = await service.process_and_save_resume(
             content, file.filename, override_date=override_date, folder_id=folder_id,
             tags=parsed_tags, manual_tags=parsed_manual_tags
@@ -205,6 +208,8 @@ async def upload_and_parse_resume(
             "message": "Resume uploaded and parsed successfully",
             "data": result,
         }
+    except (HTTPException, DatabaseBusyError):
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -338,10 +343,14 @@ async def bulk_upload_resumes(
     
     try:
         for f in files:
-            temp_path = os.path.join(temp_dir, f.filename)
-            with open(temp_path, "wb") as buffer:
-                shutil.copyfileobj(f.file, buffer)
-            files_data.append((f.filename, temp_path))
+            import asyncio
+            safe_name = os.path.basename((f.filename or 'resume').replace('\\', '/'))
+            temp_path = os.path.join(temp_dir, uuid.uuid4().hex + '_' + safe_name)
+            def copy_upload():
+                with open(temp_path, "wb") as buffer:
+                    shutil.copyfileobj(f.file, buffer)
+            await asyncio.to_thread(copy_upload)
+            files_data.append((safe_name, temp_path))
             
         result = await service.bulk_upload_resumes(
             files_data,
@@ -627,11 +636,19 @@ def search_candidates(
     pool: Optional[str] = Query(None),          # all, candidate, trainee, employee
     location: Optional[str] = Query(None),
     min_exp: Optional[float] = Query(None),
+    education: Optional[List[str]] = Query(None),
+    exp_ranges: Optional[List[str]] = Query(None),
+    uploaded_from: Optional[datetime] = Query(None),
+    uploaded_until: Optional[datetime] = Query(None),
+    intake_sources: Optional[List[str]] = Query(None),
     exp_range: Optional[str] = Query(None),     # fresher, 1-2, 2-5, 5+
-    search: Optional[str] = Query(None),
+    search: Optional[str] = Query(None, max_length=500),
     sort_by: Optional[str] = Query("newest"),   # newest, experience
     role_id: Optional[int] = Query(None),
     upload_time: Optional[List[str]] = Query(None),   # Multiple YYYY-MM
+    upload_years: Optional[List[int]] = Query(None),
+    upload_months: Optional[List[int]] = Query(None),
+    upload_days: Optional[List[int]] = Query(None),
     folder_id: Optional[List[str]] = Query(None),     # Sub-folder ID(s) or 'unassigned'
     tag: Optional[str] = Query(None),                 # Tag name or 'untagged'
     tags: Optional[List[str]] = Query(None),          # Multiple tags
@@ -639,7 +656,7 @@ def search_candidates(
     manual_tags: Optional[List[str]] = Query(None),
     limit: int = Query(50, ge=1, le=5000),
     offset: int = Query(0, ge=0),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_permission("source.candidates.view")),
     service: CandidateService = Depends(get_candidate_service)
 ):
     """Advanced candidate search with optional ATS scoring against a job role."""
@@ -647,8 +664,10 @@ def search_candidates(
         search_res = service.search_candidates(
             pool=pool, location=location, min_exp=min_exp, exp_range=exp_range,
             search=search, sort_by=sort_by, role_id=role_id, upload_time=upload_time,
+            upload_years=upload_years, upload_months=upload_months, upload_days=upload_days,
             folder_id=folder_id, tag=tag, tags=tags, manual_tag=manual_tag, manual_tags=manual_tags,
-            limit=limit, offset=offset
+            limit=limit, offset=offset, education=education, exp_ranges=exp_ranges,
+            uploaded_from=uploaded_from, uploaded_until=uploaded_until, intake_sources=intake_sources
         )
         results = search_res[0]
         total_count = search_res[1]
@@ -660,7 +679,11 @@ def search_candidates(
             "total_count": total_count,
             "query_breakdown": query_breakdown
         }
+    except DatabaseBusyError:
+        raise
     except Exception as exc:
+        if getattr(exc, 'pgcode', None) == '57014':
+            raise HTTPException(503, "Search timed out. Narrow your filters and retry.", headers={"Retry-After": "3"})
         logger.exception(f"search_candidates failed: {exc}")
         raise HTTPException(status_code=500, detail="Something went wrong while searching candidates. Please try again.")
 
@@ -822,6 +845,23 @@ def update_candidate(
         raise HTTPException(status_code=500, detail="Something went wrong while updating this candidate. Please try again.")
 
 
+@router.get("/{candidate_id}/resume-preview")
+def preview_candidate_resume(
+    candidate_id: int,
+    current_user: dict = Depends(require_permission("source.candidates.view")),
+    service: CandidateService = Depends(get_candidate_service)
+):
+    from backend.modules.source.services.resume_preview import render_preview
+    row = service.repo.get_resume_record(candidate_id)
+    if not row or not row.get("resume_path"):
+        raise HTTPException(404, "Resume not found")
+    content, media_type = render_preview(row["resume_path"], service.tenant_id, service._extract_text)
+    return Response(content=content, media_type=media_type, headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "inline", "Referrer-Policy": "no-referrer"
+    })
+
+
 @router.get("/{candidate_id}/resume")
 def get_candidate_resume(
     candidate_id: int,
@@ -829,7 +869,7 @@ def get_candidate_resume(
     service: CandidateService = Depends(get_candidate_service)
 ):
     """Download the candidate's stored resume file."""
-    candidate = service.get_candidate(candidate_id)
+    candidate = service.repo.get_resume_record(candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
         

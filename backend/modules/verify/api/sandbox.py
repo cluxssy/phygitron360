@@ -734,7 +734,7 @@ async def generate_coding_meta(
     AI-generate starter code, test cases, and programming language
     for a given coding question.
     """
-    ai = AIAgents()
+    ai = AIAgents(tenant_id=current_user["tenant_id"])
     system = "You are a coding question metadata generator."
     prompt = f"""Analyze this coding question and generate metadata for a LeetCode-style environment.
 Question: {body.question_text}
