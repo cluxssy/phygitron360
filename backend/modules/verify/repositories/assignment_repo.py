@@ -194,14 +194,22 @@ class AssignmentRepository:
                     SELECT
                         aa.id              AS assignment_id,
                         u.id               AS user_id,
-                        e.name,
+                        COALESCE(
+                            NULLIF(e.name, ''),
+                            NULLIF((SELECT full_name FROM candidates c WHERE c.user_id = u.id OR LOWER(c.email) = LOWER(u.username) ORDER BY c.id DESC LIMIT 1), '')
+                        ) AS name,
                         u.username         AS email,
                         aa.status,
                         COALESCE(aa.strike_count, 0) AS strike_count,
+                        COALESCE(aa.resume_count, 0) AS resume_count,
+                        COALESCE(aa.extra_time_seconds, 0) AS extra_time_seconds,
+                        COALESCE(aa.terminated_by_proctor, FALSE) AS terminated_by_proctor,
+                        a.time_limit_minutes,
                         aa.deadline,
                         aa.started_at,
                         aa.created_at      AS assigned_at
                     FROM assessment_assignments aa
+                    JOIN assessments a ON a.id = aa.assessment_id
                     JOIN users u ON u.id = aa.user_id
                     LEFT JOIN employees e ON e.employee_code = u.employee_code
                     WHERE aa.assessment_id = %s
@@ -275,7 +283,7 @@ class AssignmentRepository:
                     """
                     SELECT aa.id, aa.started_at, aa.resume_count, aa.strike_count,
                            aa.terminated_by_proctor, aa.proctoring_config, aa.status,
-                           aa.deadline,
+                           aa.deadline, COALESCE(aa.extra_time_seconds, 0) AS extra_time_seconds,
                            a.time_limit_minutes, a.status AS assessment_status, a.is_deleted
                     FROM assessment_assignments aa
                     JOIN assessments a ON a.id = aa.assessment_id
@@ -319,6 +327,7 @@ class AssignmentRepository:
                             raise PermissionError("The deadline for this assessment has passed.")
 
                 limit_mins = int(row["time_limit_minutes"]) if row.get("time_limit_minutes") else None
+                extra_secs = int(row.get("extra_time_seconds") or 0)
                 if row["started_at"] is None:
                     cur.execute(
                         """
@@ -331,7 +340,7 @@ class AssignmentRepository:
                         (row["id"],)
                     )
                     cur.fetchone()
-                    time_remaining = (limit_mins * 60) if limit_mins else None
+                    time_remaining = (limit_mins * 60 + extra_secs) if limit_mins else None
                 else:
                     cur.execute(
                         """
@@ -347,7 +356,7 @@ class AssignmentRepository:
                         if started_at.tzinfo is None:
                             started_at = started_at.replace(tzinfo=timezone.utc)
                         elapsed = (now - started_at).total_seconds()
-                        time_remaining = max(0, int(limit_mins * 60 - elapsed))
+                        time_remaining = max(0, int(limit_mins * 60 + extra_secs - elapsed))
                     else:
                         time_remaining = None
 
@@ -440,5 +449,124 @@ class AssignmentRepository:
 
                 conn.commit()
                 return {"strike_count": new_count, "terminated_by_proctor": should_terminate}
+        finally:
+            conn.close()
+
+    def get_strike_history(self, asm_id: int, limit: int = 200) -> List[Dict[str, Any]]:
+        """Fetch recent recorded strikes for this assessment across all assigned users."""
+        conn = get_db_connection()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    """
+                    SELECT ps.id, aa.user_id, ps.assignment_id, ps.violation_name,
+                           ps.flag_type, ps.strike_index, ps.created_at
+                    FROM proctoring_strikes ps
+                    JOIN assessment_assignments aa ON aa.id = ps.assignment_id
+                    WHERE aa.assessment_id = %s
+                    ORDER BY ps.created_at DESC
+                    LIMIT %s
+                    """,
+                    (asm_id, limit),
+                )
+                rows = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    if isinstance(d.get("created_at"), datetime.datetime):
+                        d["created_at"] = d["created_at"].isoformat()
+                    rows.append(d)
+                return rows
+        finally:
+            conn.close()
+
+    def extend_candidate_time(self, asm_id: int, user_id: int, add_seconds: int) -> Optional[Dict[str, Any]]:
+        """Add extra proctor-approved seconds to a candidate assignment and return updated remaining time."""
+        from datetime import datetime, timezone
+        conn = get_db_connection()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    """
+                    SELECT aa.id, aa.started_at, COALESCE(aa.extra_time_seconds, 0) AS extra_time_seconds,
+                           a.time_limit_minutes
+                    FROM assessment_assignments aa
+                    JOIN assessments a ON a.id = aa.assessment_id
+                    WHERE aa.assessment_id = %s AND aa.user_id = %s
+                    LIMIT 1
+                    """,
+                    (asm_id, user_id),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                new_extra = max(0, int(row["extra_time_seconds"] or 0) + int(add_seconds))
+                cur.execute(
+                    """
+                    UPDATE assessment_assignments
+                    SET extra_time_seconds = %s, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s
+                    """,
+                    (new_extra, row["id"]),
+                )
+                conn.commit()
+                limit_mins = int(row["time_limit_minutes"]) if row.get("time_limit_minutes") else None
+                started_at = row.get("started_at")
+                time_remaining = None
+                if limit_mins and started_at:
+                    if started_at.tzinfo is None:
+                        started_at = started_at.replace(tzinfo=timezone.utc)
+                    elapsed = (datetime.now(timezone.utc) - started_at).total_seconds()
+                    time_remaining = max(0, int(limit_mins * 60 + new_extra - elapsed))
+                elif limit_mins:
+                    time_remaining = limit_mins * 60 + new_extra
+                return {
+                    "assignment_id": row["id"],
+                    "user_id": user_id,
+                    "added_seconds": int(add_seconds),
+                    "extra_time_seconds": new_extra,
+                    "time_remaining_seconds": time_remaining,
+                }
+        finally:
+            conn.close()
+
+    def force_terminate_session(self, asm_id: int, user_id: int, reason: str = "Terminated by proctor") -> Optional[Dict[str, Any]]:
+        """Mark an active candidate assignment as force-terminated by a proctor."""
+        conn = get_db_connection()
+        try:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    """
+                    UPDATE assessment_assignments
+                    SET terminated_by_proctor = TRUE,
+                        status = CASE WHEN LOWER(COALESCE(status, '')) IN ('submitted', 'graded') THEN status ELSE 'terminated' END,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE assessment_id = %s AND user_id = %s
+                    RETURNING id, strike_count, status, terminated_by_proctor
+                    """,
+                    (asm_id, user_id),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                try:
+                    cur.execute(
+                        """
+                        INSERT INTO proctoring_strikes (assignment_id, violation_name, flag_type, strike_index)
+                        VALUES (%s, %s, 'proctor_terminated', %s)
+                        """,
+                        (row["id"], reason[:200], row["strike_count"] or 0),
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to record proctor termination strike: %s", exc)
+                conn.commit()
+                return {
+                    "assignment_id": row["id"],
+                    "user_id": user_id,
+                    "status": row["status"],
+                    "terminated_by_proctor": True,
+                }
         finally:
             conn.close()

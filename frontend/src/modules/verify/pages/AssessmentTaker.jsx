@@ -103,6 +103,12 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
 
   const handleCheatAttemptRef = useRef(null);
   const submitRef = useRef(null);
+  const candidateWsRef = useRef(null);
+  const focusedRateRef = useRef(false);
+  const fastSnapIntervalRef = useRef(null);
+  const thumbCanvasRef = useRef(null);
+  const telemetryStateRef = useRef({});
+  const [proctorWarningBanner, setProctorWarningBanner] = useState('');
 
   useEffect(() => {
     if (!asmId) return;
@@ -298,6 +304,40 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
   const MAX_SCREENSHOTS = 15;
   const MAX_AUDIO_CLIPS = 5;
 
+  const uploadProctoringBlob = useCallback(async (blob, filename) => {
+    try {
+      const fd = new FormData();
+      fd.append('file', blob, filename);
+      const r = await fetch('/api/verify/submissions/proctoring-evidence', {
+        method: 'POST',
+        credentials: 'include',
+        body: fd,
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.success && d.data?.file_url) {
+        return d.data.file_url;
+      }
+    } catch (_) {}
+    return null;
+  }, []);
+
+  const captureLiveThumbnail = useCallback(() => {
+    if (!videoRef.current || videoRef.current.readyState < 2) return null;
+    try {
+      if (!thumbCanvasRef.current) {
+        thumbCanvasRef.current = document.createElement('canvas');
+      }
+      const can = thumbCanvasRef.current;
+      can.width = 320;
+      can.height = 240;
+      const ctx = can.getContext('2d');
+      ctx.drawImage(videoRef.current, 0, 0, 320, 240);
+      return can.toDataURL('image/jpeg', 0.45);
+    } catch (_) {
+      return null;
+    }
+  }, []);
+
   const captureScreenshot = useCallback((label = 'Snapshot') => {
     const screenshotCount = pgEvents.current.filter(e => e.type === 'screenshot').length;
     if (screenshotCount >= MAX_SCREENSHOTS) return;
@@ -318,9 +358,18 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
         };
         pgEvents.current.push(evt);
         setProctoringEvents(prev => [...prev, evt]);
+
+        // Offload screenshot to S3/disk async so POST /submit payload remains lightweight at scale
+        can.toBlob(async (blob) => {
+          if (!blob) return;
+          const fileUrl = await uploadProctoringBlob(blob, 'capture.jpg');
+          if (fileUrl) {
+            evt.details.image = fileUrl;
+          }
+        }, 'image/jpeg', 0.55);
       }
     }
-  }, []);
+  }, [uploadProctoringBlob]);
 
   const handleProctoringViolation = useCallback(async (actionName, eventType = 'proctoring_violation', cooldownMs = 15000) => {
     if (!hasStarted || submittingRef.current) return false;
@@ -341,6 +390,14 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
     setStrikeCount(strikes.current);
     captureScreenshot(`Cheat: ${actionName}`);
 
+    // Immediately forward lightweight live thumbnail over WebSocket on strike
+    if (candidateWsRef.current && candidateWsRef.current.readyState === WebSocket.OPEN) {
+      const thumb = captureLiveThumbnail();
+      if (thumb) {
+        try { candidateWsRef.current.send(JSON.stringify({ type: 'snapshot', image: thumb })); } catch (_) {}
+      }
+    }
+
     const ts = new Date().toISOString();
     const evt = {
       type: eventType,
@@ -357,18 +414,26 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
         const recorder = new MediaRecorder(streamRef.current);
         const chunks = [];
         recorder.ondataavailable = (e) => chunks.push(e.data);
-        recorder.onstop = () => {
+        recorder.onstop = async () => {
           const blob = new Blob(chunks, { type: 'audio/webm' });
-          const reader = new FileReader();
-          reader.readAsDataURL(blob);
-          reader.onloadend = () => {
-            const clipTs = new Date().toISOString();
-            pgEvents.current.push({
-              type: 'audio_snippet',
-              details: { audio: reader.result, violation: actionName, timestamp: clipTs },
-              timestamp: clipTs
-            });
+          const clipTs = new Date().toISOString();
+          const clipEvt = {
+            type: 'audio_snippet',
+            details: { audio: '', violation: actionName, timestamp: clipTs },
+            timestamp: clipTs
           };
+          const fileUrl = await uploadProctoringBlob(blob, 'clip.webm');
+          if (fileUrl) {
+            clipEvt.details.audio = fileUrl;
+            pgEvents.current.push(clipEvt);
+          } else {
+            const reader = new FileReader();
+            reader.readAsDataURL(blob);
+            reader.onloadend = () => {
+              clipEvt.details.audio = reader.result;
+              pgEvents.current.push(clipEvt);
+            };
+          }
         };
         recorder.start();
         setTimeout(() => { if (recorder.state !== 'inactive') recorder.stop(); }, 3000);
@@ -402,6 +467,129 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
 
   useEffect(() => { submitRef.current = handleSubmit; }, [answers, proctoringEvents]);
   useEffect(() => { handleCheatAttemptRef.current = handleProctoringViolation; }, [handleProctoringViolation]);
+
+  // Keep fresh candidate progress metadata for periodic WebSocket telemetry heartbeats
+  useEffect(() => {
+    const totalQs = assessment?.is_adaptive
+      ? (assessment?.adaptive_total_questions || activeSectionQuestions.length)
+      : (assessment?.questions?.length || activeSectionQuestions.length);
+    const hasLiveCam = Boolean(streamRef.current?.getVideoTracks()?.some(t => t.readyState === 'live' && t.enabled));
+    const hasLiveMic = Boolean(streamRef.current?.getAudioTracks()?.some(t => t.readyState === 'live' && t.enabled));
+    telemetryStateRef.current = {
+      question_index: currentQIndexInSection + 1,
+      total_questions: totalQs,
+      section_title: activeSection?.title || '',
+      camera_ok: cameraRequired ? hasLiveCam : true,
+      mic_ok: micRequired ? hasLiveMic : true,
+    };
+  }, [currentQIndexInSection, activeSection, activeSectionQuestions.length, assessment, cameraRequired, micRequired, stream]);
+
+  // Two-way Candidate Live Telemetry WebSocket (heartbeats + Option A thumbnails + proctor commands)
+  useEffect(() => {
+    if (!hasStarted || !asmId) return;
+    let active = true;
+    let reconnectTimer = null;
+    let hbTimer = null;
+
+    const sendHeartbeatAndThumb = () => {
+      const ws = candidateWsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(JSON.stringify({ type: 'heartbeat', ...telemetryStateRef.current }));
+        const thumb = captureLiveThumbnail();
+        if (thumb) {
+          ws.send(JSON.stringify({ type: 'snapshot', image: thumb }));
+        }
+      } catch (_) {}
+    };
+
+    const scheduleHeartbeat = () => {
+      if (!active) return;
+      const jitterMs = 15000 + Math.floor(Math.random() * 4000);
+      hbTimer = setTimeout(() => {
+        sendHeartbeatAndThumb();
+        scheduleHeartbeat();
+      }, jitterMs);
+    };
+
+    const connectSocket = () => {
+      if (!active) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${protocol}//${window.location.host}/api/verify/live-monitor/${asmId}/candidate`);
+      candidateWsRef.current = ws;
+
+      ws.onopen = () => {
+        sendHeartbeatAndThumb();
+        scheduleHeartbeat();
+      };
+
+      ws.onmessage = (msg) => {
+        try {
+          const ev = JSON.parse(msg.data);
+          if (ev.event_type !== 'proctor_command') return;
+
+          if (ev.command === 'warn') {
+            const warnMsg = ev.payload?.message || 'Proctor warning: please keep your focus on the assessment.';
+            setProctorWarningBanner(warnMsg);
+            toast.error(`Proctor Warning: ${warnMsg}`, { duration: 7000 });
+          } else if (ev.command === 'extend_time') {
+            const rem = ev.payload?.time_remaining_seconds;
+            const added = ev.payload?.added_seconds;
+            if (rem !== null && rem !== undefined) {
+              setSectionTimeLeft(rem);
+            } else if (added) {
+              setSectionTimeLeft(prev => (prev || 0) + Number(added));
+            }
+            const minsAdded = added ? Math.round(Number(added) / 60) : 5;
+            toast.success(`Proctor extended your remaining time by +${minsAdded} minute(s).`, { duration: 6000 });
+          } else if (ev.command === 'terminate') {
+            toast.error('Your assessment session was terminated by the live proctor.', { duration: 7000 });
+            submitRef.current?.(true);
+          } else if (ev.command === 'set_focus_rate') {
+            const focused = Boolean(ev.payload?.focused);
+            focusedRateRef.current = focused;
+            if (fastSnapIntervalRef.current) {
+              clearInterval(fastSnapIntervalRef.current);
+              fastSnapIntervalRef.current = null;
+            }
+            if (focused) {
+              const pushFast = () => {
+                if (candidateWsRef.current?.readyState === WebSocket.OPEN) {
+                  const thumb = captureLiveThumbnail();
+                  if (thumb) {
+                    try { candidateWsRef.current.send(JSON.stringify({ type: 'snapshot', image: thumb })); } catch (_) {}
+                  }
+                }
+              };
+              pushFast();
+              fastSnapIntervalRef.current = setInterval(pushFast, 1500);
+            }
+          }
+        } catch (_) {}
+      };
+
+      ws.onclose = () => {
+        if (hbTimer) { clearTimeout(hbTimer); hbTimer = null; }
+        if (fastSnapIntervalRef.current) { clearInterval(fastSnapIntervalRef.current); fastSnapIntervalRef.current = null; }
+        if (active && !submittingRef.current) {
+          reconnectTimer = setTimeout(connectSocket, 4000);
+        }
+      };
+    };
+
+    connectSocket();
+
+    return () => {
+      active = false;
+      if (hbTimer) clearTimeout(hbTimer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (fastSnapIntervalRef.current) clearInterval(fastSnapIntervalRef.current);
+      if (candidateWsRef.current) {
+        try { candidateWsRef.current.close(); } catch (_) {}
+        candidateWsRef.current = null;
+      }
+    };
+  }, [hasStarted, asmId, captureLiveThumbnail]);
 
   // Periodic screenshots (only if camera is required)
   useEffect(() => {
@@ -1336,6 +1524,23 @@ export default function AssessmentTaker({ assessmentId: propAsmId }) {
           <span className="text-[10px] font-sans font-medium text-gray-400 uppercase ml-0.5">Section Time</span>
         </div>
       </div>
+
+      {/* Live Proctor Warning Banner */}
+      {proctorWarningBanner && (
+        <div className="bg-amber-50 border-b border-amber-200 px-6 py-3 flex items-center justify-between gap-4 text-xs text-amber-900">
+          <div className="flex items-center gap-2.5 font-semibold">
+            <AlertTriangle size={16} className="text-amber-600 shrink-0" />
+            <span>Proctor Message: {proctorWarningBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setProctorWarningBanner('')}
+            className="text-amber-700 hover:text-amber-900 font-bold"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Section Stepper / Header Bar (Shown when multiple sections exist) */}
       {resolvedSections.length > 1 && (

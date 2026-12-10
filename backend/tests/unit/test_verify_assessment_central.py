@@ -11,7 +11,9 @@ import pytest
 from fastapi import HTTPException
 
 from backend.core.permissions import DEFAULT_PERMISSIONS, P, require_permission
+from backend.modules.verify.api import assignments as assignments_api
 from backend.modules.verify.api import builder as builder_api
+from backend.modules.verify.api import live_monitoring as live_api
 from backend.modules.verify.api import queries as queries_api
 from backend.modules.verify.api import sandbox as sandbox_api
 from backend.modules.verify.services import assessment_tasks
@@ -237,20 +239,19 @@ def test_submit_assessment_rejects_duplicates_and_enforces_server_malpractice(mo
 
 def test_schedule_grading_uses_background_tasks_in_local_mode(monkeypatch):
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
-    started_threads = []
+    submitted_jobs = []
 
-    class FakeThread:
-        def __init__(self, target=None, name=None, daemon=None):
-            self.target = target
-            self.name = name
-            self.daemon = daemon
+    class FakeExecutor:
+        def submit(self, fn, *args, **kwargs):
+            submitted_jobs.append(fn.__name__)
+            return MagicMock()
 
-        def start(self):
-            started_threads.append(self.name)
-
-    monkeypatch.setattr("backend.modules.verify.services.submission_service.threading.Thread", FakeThread)
+    monkeypatch.setattr(
+        "backend.modules.verify.services.submission_service._get_grading_executor",
+        lambda: FakeExecutor(),
+    )
     _schedule_grading(10, 20, 30, {"1": "A"}, "public", background_tasks=MagicMock())
-    assert started_threads == ["verify-grade-10"]
+    assert submitted_jobs == ["_run_in_thread"]
 
 
 # ---------------------------------------------------------------------------
@@ -683,5 +684,188 @@ def test_blueprint_preserves_multi_subject_sections(monkeypatch):
         "Python",
     ]
     assert len({q["section_id"] for q in bp["questions"]}) == 4
+
+
+# ---------------------------------------------------------------------------
+# 7. Live Monitor (100-Student Scale Telemetry, Proctor Controls, Extra Time)
+# ---------------------------------------------------------------------------
+
+def test_live_telemetry_store_and_connection_manager_routing(monkeypatch):
+    monkeypatch.setenv("VERIFY_DISABLE_REDIS_LIVE", "true")
+    store = live_api.LiveTelemetryStore()
+
+    async def _run():
+        await store.set_telemetry(
+            "public",
+            7,
+            101,
+            {
+                "question_index": 4,
+                "total_questions": 20,
+                "section_title": "Python",
+                "camera_ok": True,
+                "mic_ok": False,
+                "online": True,
+            },
+        )
+        await store.set_thumbnail("public", 7, 101, "data:image/jpeg;base64,/9j/4AAQSkZJRg==")
+        telemetry, thumbnails = await store.get_snapshot("public", 7)
+        assert 101 in telemetry
+        assert telemetry[101]["question_index"] == 4
+        assert telemetry[101]["mic_ok"] is False
+        assert 101 in thumbnails
+        assert thumbnails[101]["image"].startswith("data:image/jpeg;base64,")
+
+        mgr = live_api.ConnectionManager()
+        monitor_ws = MagicMock()
+        monitor_ws.send_json = AsyncMock()
+        cand101_ws = MagicMock()
+        cand101_ws.send_json = AsyncMock()
+        cand102_ws = MagicMock()
+        cand102_ws.send_json = AsyncMock()
+
+        mgr.active_connections[7] = [monitor_ws]
+        mgr.candidate_connections[(7, 101)] = cand101_ws
+        mgr.candidate_connections[(7, 102)] = cand102_ws
+
+        # Direct candidate command must reach ONLY candidate 101
+        await mgr.broadcast_event(
+            7,
+            {
+                "event_type": "proctor_command",
+                "target_user_id": 101,
+                "command": "warn",
+                "payload": {"message": "Keep eyes on screen"},
+            },
+        )
+        cand101_ws.send_json.assert_awaited_once()
+        cand102_ws.send_json.assert_not_awaited()
+        monitor_ws.send_json.assert_not_awaited()
+
+        # Monitor broadcast must reach monitor WS only
+        await mgr.broadcast_event(
+            7,
+            {
+                "event_type": "strike_recorded",
+                "user_id": 101,
+                "violation_name": "tab_switch",
+                "flag_type": "tab_switch",
+                "timestamp": "2026-12-10T10:00:00+00:00",
+            },
+        )
+        monitor_ws.send_json.assert_awaited_once()
+        payload = monitor_ws.send_json.await_args.args[0]
+        assert payload["violation_name"] == "tab_switch"
+        assert payload["timestamp"] == "2026-12-10T10:00:00+00:00"
+
+    asyncio.run(_run())
+
+
+def test_get_live_monitor_snapshot_combines_db_and_telemetry(monkeypatch):
+    monkeypatch.setenv("VERIFY_DISABLE_REDIS_LIVE", "true")
+    fake_store = live_api.LiveTelemetryStore()
+    monkeypatch.setattr(live_api, "telemetry_store", fake_store)
+
+    fake_repo = MagicMock()
+    fake_repo.get_assignment_candidates.return_value = [
+        {"user_id": 101, "name": "Priyanshu Sharma", "status": "in_progress", "resume_count": 2, "extra_time_seconds": 300}
+    ]
+    fake_repo.get_strike_history.return_value = [
+        {"id": 1, "user_id": 101, "user_name": "Priyanshu Sharma", "violation_name": "tab_switch", "created_at": "2026-12-10T10:01:00Z"}
+    ]
+    monkeypatch.setattr("backend.modules.verify.repositories.assignment_repo.AssignmentRepository", lambda tenant_id: fake_repo)
+
+    async def _run():
+        await fake_store.set_telemetry("public", 7, 101, {"question_index": 8, "total_questions": 25})
+        await fake_store.set_thumbnail("public", 7, 101, "data:image/jpeg;base64,ABC")
+        res = await live_api.get_live_monitor_snapshot(7, current_user={"id": 1, "tenant_id": "public"})
+        assert len(res["data"]["candidates"]) == 1
+        assert res["data"]["candidates"][0]["resume_count"] == 2
+        assert len(res["data"]["strike_history"]) == 1
+        assert res["data"]["telemetry"][101]["question_index"] == 8
+        assert res["data"]["thumbnails"][101]["image"] == "data:image/jpeg;base64,ABC"
+
+    asyncio.run(_run())
+
+
+def test_execute_proctor_action_warn_extend_terminate_and_validation(monkeypatch):
+    sent_commands = []
+    sent_monitors = []
+
+    async def fake_cmd(asm_id, user_id, command, payload=None):
+        sent_commands.append((asm_id, user_id, command, payload))
+
+    async def fake_mon(asm_id, event_type, user_id, payload=None):
+        sent_monitors.append((asm_id, event_type, user_id, payload))
+
+    monkeypatch.setattr(assignments_api, "send_candidate_command", fake_cmd)
+    monkeypatch.setattr(assignments_api, "notify_live_monitor", fake_mon)
+
+    svc = MagicMock()
+    svc.extend_candidate_time.return_value = {"assignment_id": 9, "user_id": 55, "extra_time_seconds": 600}
+    svc.force_terminate_session.return_value = {"assignment_id": 9, "user_id": 55, "status": "terminated", "terminated_by_proctor": True}
+
+    admin = {"id": 1, "tenant_id": "public"}
+
+    # Invalid action -> 422
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(assignments_api.execute_proctor_action(7, assignments_api.ProctorActionRequest(user_id=55, action="pause"), admin, svc))
+    assert exc.value.status_code == 422
+
+    # Invalid extend_time minutes -> 422
+    with pytest.raises(HTTPException) as exc2:
+        asyncio.run(assignments_api.execute_proctor_action(7, assignments_api.ProctorActionRequest(user_id=55, action="extend_time", add_minutes=0), admin, svc))
+    assert exc2.value.status_code == 422
+
+    # Warn
+    w_res = asyncio.run(assignments_api.execute_proctor_action(7, assignments_api.ProctorActionRequest(user_id=55, action="warn", message="Look at camera"), admin, svc))
+    assert w_res["success"] is True
+    assert sent_commands[-1] == (7, 55, "warn", {"message": "Look at camera"})
+    assert sent_monitors[-1][1] == "proctor_warning"
+
+    # Extend Time (+10m)
+    e_res = asyncio.run(assignments_api.execute_proctor_action(7, assignments_api.ProctorActionRequest(user_id=55, action="extend_time", add_minutes=10), admin, svc))
+    assert e_res["data"]["extra_time_seconds"] == 600
+    svc.extend_candidate_time.assert_called_once_with(7, 55, 600)
+    assert sent_commands[-1][2] == "extend_time"
+    assert sent_monitors[-1][1] == "time_extended"
+
+    # Terminate
+    t_res = asyncio.run(assignments_api.execute_proctor_action(7, assignments_api.ProctorActionRequest(user_id=55, action="terminate", message="Multiple faces"), admin, svc))
+    assert t_res["data"]["terminated_by_proctor"] is True
+    svc.force_terminate_session.assert_called_once_with(7, 55, reason="Multiple faces")
+    assert sent_commands[-1] == (7, 55, "terminate", {"reason": "Multiple faces"})
+    assert sent_monitors[-1][1] == "proctor_terminated"
+
+    # Missing assignment -> 404
+    svc.extend_candidate_time.return_value = None
+    with pytest.raises(HTTPException) as exc3:
+        asyncio.run(assignments_api.execute_proctor_action(7, assignments_api.ProctorActionRequest(user_id=999, action="extend_time", add_minutes=5), admin, svc))
+    assert exc3.value.status_code == 404
+
+
+def test_get_assessment_for_user_includes_extra_time_seconds():
+    svc = AssessmentService(tenant_id="public")
+    svc.repo = MagicMock()
+    svc.repo.get_assessment_by_id.return_value = {
+        "id": 5,
+        "title": "Timed Exam",
+        "status": "active",
+        "time_limit_minutes": 30,
+        "questions": [],
+    }
+    svc.repo.get_candidate_assignment_state.return_value = {
+        "assignment_id": 1,
+        "status": "in_progress",
+        "terminated_by_proctor": False,
+        "started_at": datetime.now(timezone.utc) - timedelta(minutes=10),
+        "extra_time_seconds": 600,
+        "strike_count": 0,
+        "proctoring_config": None,
+        "custom_questions": None,
+    }
+    res = svc.get_assessment_for_user(5, user_id=99, is_manager=False)
+    # 30m limit (1800s) + 10m extra (600s) - 10m elapsed (600s) ~= 1800s
+    assert 1780 <= res["time_remaining_seconds"] <= 1810
 
 

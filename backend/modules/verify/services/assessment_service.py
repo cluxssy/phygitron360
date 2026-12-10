@@ -90,12 +90,13 @@ class AssessmentService:
 
             time_remaining = None
             limit_mins = int(asm["time_limit_minutes"]) if asm.get("time_limit_minutes") else None
+            extra_secs = int(row.get("extra_time_seconds") or 0)
             if session_already_started and limit_mins and started_at:
                 now = datetime.now(timezone.utc)
                 if started_at.tzinfo is None:
                     started_at = started_at.replace(tzinfo=timezone.utc)
                 elapsed = (now - started_at).total_seconds()
-                time_remaining = max(0, int(limit_mins * 60 - elapsed))
+                time_remaining = max(0, int(limit_mins * 60 + extra_secs - elapsed))
 
             custom_qs = row.get("custom_questions")
             if custom_qs:

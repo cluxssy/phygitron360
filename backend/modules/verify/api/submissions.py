@@ -131,6 +131,43 @@ async def upload_submission_file(
         },
     }
 
+
+@router.post("/proctoring-evidence")
+async def upload_proctoring_evidence(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+):
+    """Upload lightweight proctoring screenshot/audio capture asynchronously so final POST /submit stays small."""
+    filename = file.filename or "capture.jpg"
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in {".jpg", ".jpeg", ".png", ".webp", ".webm", ".ogg"}:
+        raise HTTPException(status_code=422, detail="Unsupported proctoring evidence format")
+
+    raw = await file.read()
+    if len(raw) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Proctoring capture exceeds 2MB limit")
+
+    tenant_id = current_user.get("tenant_id", "public")
+    safe_name = f"{uuid.uuid4().hex}{ext}"
+    try:
+        from backend.common.utils.s3_utils import upload_to_s3
+        file_url = upload_to_s3(
+            raw,
+            f"uploads/proctoring/{tenant_id}/{safe_name}",
+            content_type=file.content_type,
+        )
+        return {"success": True, "data": {"file_url": file_url}}
+    except Exception:
+        pass
+
+    save_dir = os.path.join(DATA_DIR, "uploads", "proctoring", tenant_id)
+    os.makedirs(save_dir, exist_ok=True)
+    save_path = os.path.join(save_dir, safe_name)
+    with open(save_path, "wb") as f:
+        f.write(raw)
+
+    return {"success": True, "data": {"file_url": f"/uploads/proctoring/{tenant_id}/{safe_name}"}}
+
 @router.get("/recent")
 def list_recent_submissions(
     limit: int = 10,

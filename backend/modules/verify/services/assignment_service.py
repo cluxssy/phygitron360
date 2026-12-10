@@ -289,3 +289,9 @@ For the given list of assessment questions:
             flag_type=flag_type,
             is_terminal=is_terminal,
         )
+
+    def extend_candidate_time(self, asm_id: int, user_id: int, add_seconds: int) -> Optional[Dict[str, Any]]:
+        return self.repo.extend_candidate_time(asm_id, user_id, add_seconds)
+
+    def force_terminate_session(self, asm_id: int, user_id: int, reason: str = "Terminated by proctor") -> Optional[Dict[str, Any]]:
+        return self.repo.force_terminate_session(asm_id, user_id, reason=reason)

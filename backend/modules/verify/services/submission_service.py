@@ -1,8 +1,8 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
-import threading
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 
@@ -11,6 +11,16 @@ from backend.modules.verify.repositories.assessment_repo import AssessmentReposi
 from backend.common.services.ai.agents import AIAgents
 
 logger = logging.getLogger(__name__)
+
+_GRADING_WORKERS = max(1, int(os.getenv("VERIFY_GRADING_WORKERS", "4")))
+_GRADING_EXECUTOR: Optional[ThreadPoolExecutor] = None
+
+
+def _get_grading_executor() -> ThreadPoolExecutor:
+    global _GRADING_EXECUTOR
+    if _GRADING_EXECUTOR is None:
+        _GRADING_EXECUTOR = ThreadPoolExecutor(max_workers=_GRADING_WORKERS, thread_name_prefix="verify-grade")
+    return _GRADING_EXECUTOR
 
 
 def _schedule_grading(
@@ -46,8 +56,7 @@ def _schedule_grading(
         except Exception as exc:
             logger.exception("Background grading thread failed for result %s: %s", result_id, exc)
 
-    t = threading.Thread(target=_run_in_thread, name=f"verify-grade-{result_id}", daemon=True)
-    t.start()
+    _get_grading_executor().submit(_run_in_thread)
 
 
 class SubmissionService:

@@ -224,6 +224,7 @@ class AssessmentRepository:
                     """
                     SELECT aa.id AS assignment_id, aa.strike_count, aa.terminated_by_proctor,
                            aa.proctoring_config, aa.started_at, aa.status, aa.deadline,
+                           COALESCE(aa.extra_time_seconds, 0) AS extra_time_seconds,
                            aa.custom_questions
                     FROM assessment_assignments aa
                     WHERE aa.assessment_id = %s AND aa.user_id = %s
