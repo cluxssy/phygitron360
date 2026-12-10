@@ -1007,6 +1007,7 @@ def create_tables(schema_name='public'):
         cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ")
         cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS proctoring_config JSONB")
         cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS resume_count INTEGER DEFAULT 0")
+        cur.execute("ALTER TABLE assessment_assignments ADD COLUMN IF NOT EXISTS extra_time_seconds INTEGER DEFAULT 0")
 
         cur.execute("ALTER TABLE assessment_results ADD COLUMN IF NOT EXISTS is_malpractice BOOLEAN DEFAULT FALSE")
         cur.execute("ALTER TABLE assessment_results ADD COLUMN IF NOT EXISTS weak_skill_ids JSONB DEFAULT '[]'::jsonb")

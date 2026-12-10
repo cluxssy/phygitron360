@@ -5,9 +5,12 @@
 -- Run against EVERY tenant schema + public schema
 -- ============================================================
 
--- 1. Adaptive assessment flag & assignment linkage
+-- 1. Adaptive assessment flag & assignment linkage / extra proctor time
 ALTER TABLE assessments
     ADD COLUMN IF NOT EXISTS is_adaptive BOOLEAN DEFAULT FALSE;
+
+ALTER TABLE assessment_assignments
+    ADD COLUMN IF NOT EXISTS extra_time_seconds INTEGER DEFAULT 0;
 
 -- 2. Link assessment_results back to specific assessment_assignments (retake tracking)
 ALTER TABLE assessment_results

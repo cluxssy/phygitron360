@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from backend.core.dependencies import get_current_user, require_permission
 from backend.core.permissions import P
 from backend.modules.verify.services.assignment_service import AssignmentService
-from backend.modules.verify.api.live_monitoring import notify_live_monitor
+from backend.modules.verify.api.live_monitoring import notify_live_monitor, send_candidate_command
 
 # ---------------------------------------------------------------------------
 # Pydantic models
@@ -36,6 +36,13 @@ class RecordStrikeRequest(BaseModel):
     violation_name: str = "proctoring_violation"
     flag_type: str = "proctoring_violation"
     is_terminal: bool = False   # True when MAX_STRIKES is reached on the client
+
+
+class ProctorActionRequest(BaseModel):
+    user_id: int
+    action: str  # warn | extend_time | terminate
+    message: Optional[str] = None
+    add_minutes: Optional[int] = 5
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/verify/assignments", tags=["Verify - Assignments"])
@@ -128,7 +135,11 @@ async def assign_assessment(
 @router.get("/{asm_id}/candidates")
 def list_candidates(
     asm_id: int,
-    current_user: dict = Depends(require_permission(P.VERIFY_ASSESS_ASSIGN)),
+    current_user: dict = Depends(require_permission([
+        P.VERIFY_ASSESS_ASSIGN,
+        P.VERIFY_MONITORING_VIEW,
+        P.VERIFY_RESULTS_VIEW,
+    ])),
     service: AssignmentService = Depends(get_assignment_service),
 ):
     """List all users assigned to an assessment along with their status."""
@@ -190,10 +201,60 @@ async def record_proctoring_strike(
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
 
-    # Broadcast to HR live monitor
-    asyncio.create_task(notify_live_monitor(asm_id, "strike_recorded", current_user["id"], result))
+    # Broadcast to HR live monitor with exact violation reason & category
+    asyncio.create_task(
+        notify_live_monitor(
+            asm_id,
+            "strike_recorded",
+            current_user["id"],
+            {
+                **result,
+                "violation_name": body.violation_name,
+                "flag_type": body.flag_type,
+            },
+        )
+    )
 
     return {"success": True, "data": result, "message": "Strike recorded"}
+
+
+@router.post("/{asm_id}/proctor-action")
+async def execute_proctor_action(
+    asm_id: int,
+    body: ProctorActionRequest,
+    current_user: dict = Depends(require_permission([P.VERIFY_MONITORING_VIEW, P.VERIFY_ASSESS_MANAGE])),
+    service: AssignmentService = Depends(get_assignment_service),
+):
+    """Execute a live proctor control action against an active candidate (warn | extend_time | terminate)."""
+    act = (body.action or "").strip().lower()
+    if act not in ("warn", "extend_time", "terminate"):
+        raise HTTPException(status_code=422, detail="Action must be 'warn', 'extend_time', or 'terminate'.")
+
+    if act == "warn":
+        msg = (body.message or "Please follow exam proctoring guidelines and keep your focus on the screen.").strip()
+        await send_candidate_command(asm_id, body.user_id, "warn", {"message": msg})
+        await notify_live_monitor(asm_id, "proctor_warning", body.user_id, {"message": msg})
+        return {"success": True, "message": "Warning sent", "data": {"user_id": body.user_id, "action": act}}
+
+    if act == "extend_time":
+        mins = int(5 if body.add_minutes is None else body.add_minutes)
+        if mins < 1 or mins > 120:
+            raise HTTPException(status_code=422, detail="Time extension must be between 1 and 120 minutes.")
+        updated = service.extend_candidate_time(asm_id, body.user_id, mins * 60)
+        if not updated:
+            raise HTTPException(status_code=404, detail="Assignment not found for candidate")
+        await send_candidate_command(asm_id, body.user_id, "extend_time", updated)
+        await notify_live_monitor(asm_id, "time_extended", body.user_id, updated)
+        return {"success": True, "message": f"Extended time by {mins} minute(s)", "data": updated}
+
+    # terminate
+    reason = (body.message or "Session terminated by live proctor").strip()
+    term_res = service.force_terminate_session(asm_id, body.user_id, reason=reason)
+    if not term_res:
+        raise HTTPException(status_code=404, detail="Assignment not found for candidate")
+    await send_candidate_command(asm_id, body.user_id, "terminate", {"reason": reason})
+    await notify_live_monitor(asm_id, "proctor_terminated", body.user_id, {"reason": reason, **term_res})
+    return {"success": True, "message": "Candidate session terminated", "data": term_res}
 
 
 class AdaptiveNextRequest(BaseModel):
